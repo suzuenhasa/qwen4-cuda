@@ -1,0 +1,343 @@
+#include "kernels.cuh"
+#include "ggml_quants.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <vector>
+#include <random>
+#include <cstring>
+
+static uint16_t f32_to_f16_host(float f) {
+    __half h = __float2half(f);
+    uint16_t u;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+
+static uint16_t f32_to_bf16_host(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t)(u >> 16);
+}
+
+static float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    float md = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+    return md;
+}
+
+static float rel_l2_err(const std::vector<float>& ref, const std::vector<float>& got) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        double d = double(ref[i]) - double(got[i]);
+        num += d * d;
+        den += double(ref[i]) * double(ref[i]);
+    }
+    return (float)std::sqrt(num / std::max(den, 1e-12));
+}
+
+static bool test_quant_matmul(GGMLType wtype, int M, int N, int K) {
+    std::mt19937 rng(1234 + (int)wtype * 17 + M);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> f_dist(-1.0f, 1.0f);
+
+    size_t row_bytes = ggml_row_nbytes(wtype, K);
+    std::vector<uint8_t> h_w(row_bytes * N);
+    for (auto& b : h_w) b = (uint8_t)byte_dist(rng);
+
+    // Fix FP16 scales to valid finite non-NaN values for each block type!
+    if (wtype == GGML_TYPE_Q8_0) {
+        auto* blks = (block_q8_0*)h_w.data();
+        for (int i = 0; i < N * (K / 32); ++i) blks[i].d = f32_to_f16_host(0.02f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ4_XS) {
+        auto* blks = (block_iq4_xs*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.005f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_Q4_K) {
+        auto* blks = (block_q4_K*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) {
+            blks[i].d    = f32_to_f16_host(0.01f * (1 + (i % 4)));
+            blks[i].dmin = f32_to_f16_host(0.01f * (1 + (i % 3)));
+        }
+    } else if (wtype == GGML_TYPE_Q5_K) {
+        auto* blks = (block_q5_K*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) {
+            blks[i].d    = f32_to_f16_host(0.01f * (1 + (i % 4)));
+            blks[i].dmin = f32_to_f16_host(0.01f * (1 + (i % 3)));
+        }
+    } else if (wtype == GGML_TYPE_Q6_K) {
+        auto* blks = (block_q6_K*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.005f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_BF16) {
+        auto* p = (uint16_t*)h_w.data();
+        for (int i = 0; i < N * K; ++i) p[i] = f32_to_bf16_host(f_dist(rng));
+    } else if (wtype == GGML_TYPE_F16) {
+        auto* p = (uint16_t*)h_w.data();
+        for (int i = 0; i < N * K; ++i) p[i] = f32_to_f16_host(f_dist(rng));
+    } else if (wtype == GGML_TYPE_F32) {
+        auto* p = (float*)h_w.data();
+        for (int i = 0; i < N * K; ++i) p[i] = f_dist(rng);
+    }
+
+    std::vector<float> h_x(M * K);
+    for (auto& v : h_x) v = f_dist(rng);
+
+    // Exact FP32 CPU reference via host dequantizer
+    std::vector<float> w_row_f(K);
+    std::vector<float> h_ref(M * N, 0.0f);
+    for (int r = 0; r < N; ++r) {
+        dequant_row_host(wtype, h_w.data() + (size_t)r * row_bytes, w_row_f.data(), K);
+        for (int m = 0; m < M; ++m) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) acc += double(w_row_f[k]) * double(h_x[m * K + k]);
+            h_ref[m * N + r] = (float)acc;
+        }
+    }
+
+    // GPU run
+    DeviceTensor W;
+    W.type = wtype; W.ne0 = K; W.ne1 = N; W.nbytes = h_w.size();
+    CUDA_CHECK(cudaMalloc(&W.ptr, W.nbytes));
+    CUDA_CHECK(cudaMemcpy(W.ptr, h_w.data(), W.nbytes, cudaMemcpyHostToDevice));
+
+    float *d_x, *d_y;
+    block_q8_1* d_xq;
+    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y, h_ref.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_xq, (size_t)M * (K / 32) * sizeof(block_q8_1)));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    q4k::linear_forward_auto(W, d_x, d_xq, d_y, M, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> h_got(M * N);
+    CUDA_CHECK(cudaMemcpy(h_got.data(), d_y, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    cudaFree(W.ptr); cudaFree(d_x); cudaFree(d_y); cudaFree(d_xq);
+
+    float rel = rel_l2_err(h_ref, h_got);
+    // Q8_1 activation quant introduces ~0.5% relative L2 noise; FP types should be < 1e-4
+    bool is_fp = (wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_BF16);
+    float tol = is_fp ? 1e-3f : 0.015f;
+    bool ok = (rel < tol);
+    std::printf("  [matmul %-6s M=%d N=%d K=%d] rel_L2 = %.6f (tol=%.4f) -> %s\n",
+                ggml_type_name(wtype), M, N, K, rel, tol, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_deltanet_batch_equivalence() {
+    // Verify batched M=4 DeltaNet matches 4 sequential M=1 calls to < 1e-5!
+    const int M = 4;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<float> h_q(M * 2048), h_k(M * 2048), h_conv(M * 8192), h_g(M * 32), h_b(M * 32);
+    for (auto& v : h_q) v = dist(rng) * 0.1f;
+    for (auto& v : h_k) v = dist(rng) * 0.1f;
+    for (auto& v : h_conv) v = dist(rng);
+    for (auto& v : h_g) v = -std::fabs(dist(rng)) - 0.1f;
+    for (auto& v : h_b) v = 0.5f + 0.4f * dist(rng);
+
+    float *dq, *dk, *dv, *dg, *db, *ds1, *ds2, *do1, *do2;
+    CUDA_CHECK(cudaMalloc(&dq, h_q.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dk, h_k.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dv, h_conv.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dg, h_g.size() * 4));
+    CUDA_CHECK(cudaMalloc(&db, h_b.size() * 4));
+    CUDA_CHECK(cudaMalloc(&ds1, 32ULL * 128 * 128 * 4));
+    CUDA_CHECK(cudaMalloc(&ds2, 32ULL * 128 * 128 * 4));
+    CUDA_CHECK(cudaMalloc(&do1, M * 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&do2, M * 4096 * 4));
+    CUDA_CHECK(cudaMemset(ds1, 0, 32ULL * 128 * 128 * 4));
+    CUDA_CHECK(cudaMemset(ds2, 0, 32ULL * 128 * 128 * 4));
+    CUDA_CHECK(cudaMemcpy(dq, h_q.data(), h_q.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dk, h_k.data(), h_k.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dv, h_conv.data(), h_conv.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dg, h_g.data(), h_g.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(db, h_b.data(), h_b.size() * 4, cudaMemcpyHostToDevice));
+
+    // Batched M=4
+    q4k::gdn_recurrent_step(dq, dk, dv, dg, db, ds1, do1, M, 0);
+    // Sequential 4x M=1
+    for (int m = 0; m < M; ++m) {
+        q4k::gdn_recurrent_step(dq + m*2048, dk + m*2048, dv + m*8192, dg + m*32, db + m*32,
+                                ds2, do2 + m*4096, 1, 0);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> o1(M * 4096), o2(M * 4096);
+    CUDA_CHECK(cudaMemcpy(o1.data(), do1, o1.size() * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(o2.data(), do2, o2.size() * 4, cudaMemcpyDeviceToHost));
+
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dg); cudaFree(db);
+    cudaFree(ds1); cudaFree(ds2); cudaFree(do1); cudaFree(do2);
+
+    float md = max_abs_diff(o1, o2);
+    bool ok = (md < 1e-5f);
+    std::printf("  [DeltaNet M=4 vs 4x(M=1)] max_abs_diff = %.2e -> %s\n", md, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_ple_dilated_conv_equivalence() {
+    // Verify batched M=4 PLE dilated conv (K=4, dil=3, hist=9) matches 4 sequential M=1 calls!
+    const int M = 4, C = 1024, K = 4, dil = 3, hist = 9;
+    std::mt19937 rng(999);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    std::vector<float> h_norm(M * C), h_gated(M * C), h_hid(M * C);
+    std::vector<uint16_t> h_w(C * K);
+    for (auto& v : h_norm) v = dist(rng);
+    for (auto& v : h_gated) v = dist(rng);
+    for (auto& v : h_hid) v = dist(rng);
+    for (auto& w : h_w) w = f32_to_f16_host(dist(rng) * 0.25f);
+
+    float *dn, *dg, *dh1, *dh2, *ds1, *ds2;
+    half* dw;
+    CUDA_CHECK(cudaMalloc(&dn, M * C * 4));
+    CUDA_CHECK(cudaMalloc(&dg, M * C * 4));
+    CUDA_CHECK(cudaMalloc(&dh1, M * C * 4));
+    CUDA_CHECK(cudaMalloc(&dh2, M * C * 4));
+    CUDA_CHECK(cudaMalloc(&ds1, hist * C * 4));
+    CUDA_CHECK(cudaMalloc(&ds2, hist * C * 4));
+    CUDA_CHECK(cudaMalloc(&dw, C * K * 2));
+
+    CUDA_CHECK(cudaMemcpy(dn, h_norm.data(), M * C * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dg, h_gated.data(), M * C * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dh1, h_hid.data(), M * C * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dh2, h_hid.data(), M * C * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dw, h_w.data(), C * K * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(ds1, 0, hist * C * 4));
+    CUDA_CHECK(cudaMemset(ds2, 0, hist * C * 4));
+
+    q4k::ple_dilated_conv_silu_add(dn, dg, dw, ds1, dh1, M, C, K, dil, 0);
+    for (int m = 0; m < M; ++m) {
+        q4k::ple_dilated_conv_silu_add(dn + m*C, dg + m*C, dw, ds2, dh2 + m*C, 1, C, K, dil, 0);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> o1(M * C), o2(M * C), s1(hist * C), s2(hist * C);
+    CUDA_CHECK(cudaMemcpy(o1.data(), dh1, o1.size() * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(o2.data(), dh2, o2.size() * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(s1.data(), ds1, s1.size() * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(s2.data(), ds2, s2.size() * 4, cudaMemcpyDeviceToHost));
+
+    cudaFree(dn); cudaFree(dg); cudaFree(dh1); cudaFree(dh2); cudaFree(ds1); cudaFree(ds2); cudaFree(dw);
+
+    float md = std::max(max_abs_diff(o1, o2), max_abs_diff(s1, s2));
+    bool ok = (md < 1e-5f);
+    std::printf("  [PLE dilated conv M=4 vs 4x(M=1)] max_abs_diff = %.2e -> %s\n", md, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_gqa_i8_flash_decoding() {
+    // Verify 8-Warp Shared-KV INT8 + dp4a GQA (16 Q heads, 2 KV heads, head_dim=256) against exact FP32!
+    const int seq_len = 64, n_heads = 16, n_kv_heads = 2, head_dim = 256, rope_dims = 64;
+    std::mt19937 rng(2070);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    std::vector<float> h_k_in(seq_len * n_kv_heads * head_dim);
+    std::vector<float> h_v_in(seq_len * n_kv_heads * head_dim);
+    std::vector<float> h_knw(head_dim, 1.0f);
+    std::vector<float> h_q(n_heads * head_dim), h_gate(n_heads * head_dim);
+    for (auto& v : h_k_in) v = dist(rng);
+    for (auto& v : h_v_in) v = dist(rng);
+    for (auto& v : h_q)    v = dist(rng);
+    for (auto& v : h_gate) v = dist(rng);
+
+    float *dk_in, *dv_in, *dknw, *dq, *dg, *dout;
+    int8_t *dkc, *dvc;
+    half *dks, *dvs;
+    CUDA_CHECK(cudaMalloc(&dk_in, h_k_in.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dv_in, h_v_in.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dknw, head_dim * 4));
+    CUDA_CHECK(cudaMalloc(&dq, h_q.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dg, h_gate.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dout, h_q.size() * 4));
+    CUDA_CHECK(cudaMalloc(&dkc, h_k_in.size()));
+    CUDA_CHECK(cudaMalloc(&dvc, h_v_in.size()));
+    CUDA_CHECK(cudaMalloc(&dks, seq_len * n_kv_heads * 2));
+    CUDA_CHECK(cudaMalloc(&dvs, seq_len * n_kv_heads * 2));
+
+    CUDA_CHECK(cudaMemcpy(dk_in, h_k_in.data(), h_k_in.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dv_in, h_v_in.data(), h_v_in.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dknw, h_knw.data(), head_dim * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dq, h_q.data(), h_q.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dg, h_gate.data(), h_gate.size() * 4, cudaMemcpyHostToDevice));
+
+    q4k::attn_kv_norm_rope_store_i8(dk_in, dv_in, dknw, dkc, dks, dvc, dvs,
+                                    seq_len, 0, n_kv_heads, head_dim, rope_dims, 1e7f, 1e-6f, 0);
+    q4k::attn_gqa_gated_i8(dq, dkc, dks, dvc, dvs, dg, nullptr, 0, 4, dout,
+                           1, seq_len - 1, n_heads, n_kv_heads, head_dim, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> h_got(n_heads * head_dim);
+    CUDA_CHECK(cudaMemcpy(h_got.data(), dout, h_got.size() * 4, cudaMemcpyDeviceToHost));
+
+    // Exact FP32 CPU reference
+    std::vector<float> k_ref(seq_len * n_kv_heads * head_dim);
+    for (int p = 0; p < seq_len; ++p) {
+        for (int h = 0; h < n_kv_heads; ++h) {
+            const float* src = &h_k_in[(p * n_kv_heads + h) * head_dim];
+            float* dst = &k_ref[(p * n_kv_heads + h) * head_dim];
+            double s2 = 0; for (int d = 0; d < head_dim; ++d) s2 += src[d]*src[d];
+            float inv = 1.0f / std::sqrt((float)(s2 / head_dim) + 1e-6f);
+            for (int d = 0; d < head_dim; ++d) dst[d] = src[d] * inv;
+            for (int d = 0; d < rope_dims / 2; ++d) {
+                float freq = std::pow(1e7f, -2.0f * d / rope_dims);
+                float c = std::cos(p * freq), s = std::sin(p * freq);
+                float x0 = dst[d], x1 = dst[d + rope_dims / 2];
+                dst[d] = x0 * c - x1 * s;
+                dst[d + rope_dims / 2] = x0 * s + x1 * c;
+            }
+        }
+    }
+    std::vector<float> h_ref(n_heads * head_dim, 0.0f);
+    float scale = 1.0f / std::sqrt((float)head_dim);
+    for (int h = 0; h < n_heads; ++h) {
+        int kvh = h / (n_heads / n_kv_heads);
+        std::vector<float> scores(seq_len);
+        float mx = -1e30f;
+        for (int p = 0; p < seq_len; ++p) {
+            double dot = 0;
+            for (int d = 0; d < head_dim; ++d)
+                dot += h_q[h * head_dim + d] * k_ref[(p * n_kv_heads + kvh) * head_dim + d];
+            scores[p] = (float)dot * scale;
+            mx = std::max(mx, scores[p]);
+        }
+        double sum = 0;
+        for (int p = 0; p < seq_len; ++p) { scores[p] = std::exp(scores[p] - mx); sum += scores[p]; }
+        for (int d = 0; d < head_dim; ++d) {
+            double acc = 0;
+            for (int p = 0; p < seq_len; ++p)
+                acc += (scores[p] / sum) * h_v_in[(p * n_kv_heads + kvh) * head_dim + d];
+            float sig = 1.0f / (1.0f + std::exp(-h_gate[h * head_dim + d]));
+            h_ref[h * head_dim + d] = (float)acc * sig;
+        }
+    }
+
+    cudaFree(dk_in); cudaFree(dv_in); cudaFree(dknw); cudaFree(dq); cudaFree(dg); cudaFree(dout);
+    cudaFree(dkc); cudaFree(dvc); cudaFree(dks); cudaFree(dvs);
+
+    float rel = rel_l2_err(h_ref, h_got);
+    float snr_db = -20.0f * std::log10(std::max(rel, 1e-9f));
+    bool ok = (snr_db > 30.0f);
+    std::printf("  [8-Warp Shared-KV INT8 GQA (8:1)] rel_L2 = %.5f | SNR = %.1f dB -> %s\n",
+                rel, snr_db, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+int main() {
+    std::printf("=== qwen4-cuda Kernel Mathematical Verification Suite ===\n");
+    bool all_ok = true;
+    for (GGMLType t : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K,
+                       GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_BF16,
+                       GGML_TYPE_F16, GGML_TYPE_F32}) {
+        all_ok &= test_quant_matmul(t, 1, 64, 512);
+        all_ok &= test_quant_matmul(t, 4, 64, 512);
+    }
+    all_ok &= test_deltanet_batch_equivalence();
+    all_ok &= test_ple_dilated_conv_equivalence();
+    all_ok &= test_gqa_i8_flash_decoding();
+
+    std::printf("=== RESULT: %s ===\n", all_ok ? "ALL TESTS PASSED!" : "FAILURE DETECTED!");
+    return all_ok ? 0 : 1;
+}

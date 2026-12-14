@@ -1,0 +1,345 @@
+#pragma once
+#include "gguf.h"
+#include "tokenizer.h"
+#include "kernels.cuh"
+#include "expert_cache.h"
+#include <vector>
+#include <string>
+#include <cstdint>
+#include <unordered_map>
+#include <array>
+
+struct Qwen4Config {
+    int n_layers_trunk = 40;
+    int n_layers_all   = 41; // 40 trunk + 1 MTP
+    int hidden_size    = 2048;
+    int hc_count       = 4;
+    int hc_dim         = 8192;
+    int hc_low_rank    = 256;
+    int vocab_size     = 248320;
+    float rms_eps      = 1e-6f;
+
+    // Attention (QSA / Full)
+    int n_heads        = 16;
+    int n_kv_heads     = 2;
+    int head_dim       = 256;
+    int rope_dims      = 64;
+    float rope_theta   = 10000000.0f;
+    int indexer_heads  = 4;
+    int indexer_dim    = 128;
+    int indexer_budget = 2048;
+    int indexer_kpool  = 4;
+
+    // DeltaNet (Linear Attention)
+    int ssm_conv_k     = 4;
+    int ssm_state_size = 128;
+    int ssm_n_k_heads  = 16;
+    int ssm_n_v_heads  = 32;
+    int ssm_inner_size = 4096;
+
+    // MoE
+    int n_experts      = 256;
+    int n_experts_used = 8;
+    int moe_inter      = 512;
+    int shexp_inter    = 512;
+
+    // PLE / Engram
+    int ple_layer      = 1; // from GGUF qwen4exp.ple.layers = [1]
+    int ple_ngram_size = 3;
+    int ple_heads_per_ngram = 8;
+    int ple_n_heads    = 16;
+    int ple_head_dim   = 128;
+    int ple_conv_k     = 4;
+    int ple_eos_id     = 248044;
+    std::vector<uint64_t> ple_multipliers;
+    std::vector<uint32_t> ple_head_offsets;
+    std::vector<uint32_t> ple_head_vocab_sizes;
+
+    std::vector<bool> is_recurrent;
+    bool has_engram = false;
+    bool has_mtp    = false;
+};
+
+struct Qwen4LayerWeights {
+    bool is_recurrent = true;
+    bool is_ple = false;
+
+    // Hyper-Connections
+    DeviceTensor hc_attn_norm;
+    DeviceTensor hc_attn_down_inject;
+    DeviceTensor hc_attn_down;
+    DeviceTensor hc_attn_inject;
+    DeviceTensor hc_attn_up;
+
+    DeviceTensor hc_ffn_norm;
+    DeviceTensor hc_ffn_down_inject;
+    DeviceTensor hc_ffn_down;
+    DeviceTensor hc_ffn_inject;
+    DeviceTensor hc_ffn_up;
+
+    // Linear Attention (Gated DeltaNet)
+    DeviceTensor wqkv_z;
+    DeviceTensor wqkv;
+    DeviceTensor wqkv_gate;
+    DeviceTensor ssm_conv1d;
+    DeviceTensor ssm_dt;
+    DeviceTensor ssm_a;
+    DeviceTensor ssm_beta_alpha;
+    DeviceTensor ssm_beta;
+    DeviceTensor ssm_alpha;
+    DeviceTensor ssm_norm;
+    DeviceTensor ssm_out;
+
+    // Full / QSA Attention
+    DeviceTensor wq;
+    DeviceTensor wk;
+    DeviceTensor wv;
+    DeviceTensor wqkv_full; // in case merged
+    DeviceTensor wo;
+    DeviceTensor attn_q_norm;
+    DeviceTensor attn_k_norm;
+    DeviceTensor index_q_proj;
+    DeviceTensor index_k_proj;
+    DeviceTensor index_q_norm;
+    DeviceTensor index_k_norm;
+
+    // PLE / Engram (only layer 1)
+    DeviceTensor ple_key;
+    DeviceTensor ple_value;
+    DeviceTensor ple_norm_key;
+    DeviceTensor ple_norm_query;
+    DeviceTensor ple_norm_conv;
+    DeviceTensor ple_conv1d;
+
+    // MoE Router & Shared Expert (always GPU-resident!)
+    DeviceTensor ffn_gate_inp;
+    DeviceTensor ffn_gate_inp_shexp;
+    DeviceTensor ffn_gate_shexp;
+    DeviceTensor ffn_up_shexp;
+    DeviceTensor ffn_down_shexp;
+
+    // MTP-only tensors (layer 40)
+    DeviceTensor nextn_eh_proj;
+    DeviceTensor nextn_enorm;
+    DeviceTensor nextn_hnorm;
+    DeviceTensor nextn_hc_head_norm;
+    DeviceTensor nextn_hc_head_down;
+    DeviceTensor nextn_hc_head_up;
+};
+
+struct GenerateOptions {
+    int   max_tokens = 128;
+    float temperature = 0.0f; // 0.0 = greedy
+    float top_p = 0.95f;
+    int   top_k = 20;
+    bool  use_mtp = true;
+    int   mtp_draft_k = 2;    // number of draft tokens per step (1..3)
+    bool  use_engram = true;
+    bool  stream_stdout = true;
+    bool  profile = false;
+};
+
+struct StageProfile {
+    double embd_ple_ms   = 0.0;
+    double attn_hc_ms    = 0.0;
+    double moe_route_ms  = 0.0;
+    double moe_hit_ms    = 0.0;
+    double moe_fetch_ms  = 0.0; // CPU memcpy/pread + async H2D issue
+    double moe_wait_ms   = 0.0; // GPU wait for DMA + miss compute
+    double lm_head_ms    = 0.0;
+    int    n_calls       = 0;
+    void reset() { *this = StageProfile{}; }
+};
+
+struct GenerateStats {
+    int    prompt_tokens = 0;
+    int    gen_tokens = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int    mtp_steps = 0;
+    int    mtp_drafted = 0;
+    int    mtp_accepted = 0;
+    ExpertCacheStats cache_stats;
+    StageProfile profile;
+};
+
+class Qwen4Model {
+public:
+    Qwen4Model() = default;
+    ~Qwen4Model();
+
+    bool load(const std::string& model_shard1_path,
+              const std::string& engram_shard2_path = "",
+              int max_ctx = 4096,
+              size_t vram_cache_mb = 0, // 0 = auto-size to fill RTX 2070 safely
+              size_t ram_cache_mb  = 0, // 0 = auto-size to available RAM
+              bool   load_mtp      = true);
+
+    void reset_state();
+
+    // Run trunk forward for M tokens at positions [pos_start .. pos_start + M - 1].
+    // Writes logits for ALL M tokens (or last token if only_last_logits) into d_logits [M, vocab],
+    // and optionally saves trunk hc-wide residual [M, 8192] into d_h_nextn_out.
+    void forward_trunk(const std::vector<int32_t>& tokens,
+                       int pos_start,
+                       bool only_last_logits,
+                       bool save_replay_trace,
+                       float* d_logits_out,
+                       float* d_h_nextn_out = nullptr);
+
+    // Run 1-layer built-in MTP head for M tokens + previous trunk/mtp h [M, 8192] at [pos_start..pos_start+M-1].
+    // If return_last_token=true, returns greedy drafted token id and copies last MTP hidden state to d_h_nextn_io!
+    int32_t forward_mtp_batch(const std::vector<int32_t>& tokens, int pos_start,
+                              float* d_h_nextn_io, bool compute_next_tok);
+
+    // High-level generation (supports both standard decode and MTP speculative decode!)
+    std::vector<int32_t> generate(const std::vector<int32_t>& prompt_tokens,
+                                  const GenerateOptions& opts,
+                                  GenerateStats& stats);
+
+    const Qwen4Config& config() const { return cfg_; }
+    const Qwen4Tokenizer& tokenizer() const { return tok_; }
+    ExpertCache& expert_cache() { return expert_cache_; }
+    int max_ctx() const { return max_ctx_; }
+
+private:
+    GGUFFile       gguf_;
+    Qwen4Config    cfg_;
+    Qwen4Tokenizer tok_;
+    ExpertCache    expert_cache_;     // Compact 1.625 MiB slots for all 40 trunk layers!
+    ExpertCache    mtp_expert_cache_; // Dedicated mini-cache for layer 40 MTP (2.06 MiB Q5_K experts)
+
+    int max_ctx_ = 4096;
+    static constexpr int MAX_BATCH = 8; // max tokens per forward chunk (prefill / MTP verify)
+
+    // Streams & events for Compute / PCIe DMA overlap
+    cudaStream_t compute_stream_ = nullptr;
+    cudaStream_t copy_stream_    = nullptr;
+    cudaEvent_t  dma_done_event_ = nullptr;
+
+    // CPU-resident large tables (0 MB VRAM!)
+    const GGUFTensorInfo* ti_tok_embd_ = nullptr;
+    const GGUFTensorInfo* ti_ple_embd_ = nullptr;
+    std::vector<uint8_t>  h_tok_embd_; // kept in RAM for fast O(1) embedding lookup (~400 MB)
+
+    // GPU-resident global weights
+    DeviceTensor hc_head_norm_;
+    DeviceTensor hc_head_down_;
+    DeviceTensor hc_head_up_;
+    DeviceTensor output_w_; // LM head [2048, 248320]
+    std::vector<Qwen4LayerWeights> layers_;
+    std::vector<void*> gpu_allocs_;
+
+    // Recurrent & KV State on GPU
+    int n_recr_layers_ = 0;
+    int n_full_layers_ = 0; // includes MTP layer if loaded
+    std::vector<int> layer_to_recr_idx_;
+    std::vector<int> layer_to_full_idx_;
+
+    float* d_gdn_state_      = nullptr; // [n_recr, 32, 128, 128] (~60 MiB)
+    float* d_gdn_conv_state_ = nullptr; // [n_recr, 3, 8192] (~2.8 MiB)
+    float* d_ple_conv_state_ = nullptr; // [9, 8192] (~0.3 MiB)
+
+    // MTP rollback snapshot buffers (~63 MiB + ~6 MiB trace -> 0.3ms exact rollback!)
+    float* d_gdn_state_snap_      = nullptr;
+    float* d_gdn_conv_state_snap_ = nullptr;
+    float* d_ple_conv_state_snap_ = nullptr;
+    float* d_trace_q_             = nullptr; // [n_recr, MAX_BATCH, 2048]
+    float* d_trace_k_             = nullptr; // [n_recr, MAX_BATCH, 2048]
+    float* d_trace_v_             = nullptr; // [n_recr, MAX_BATCH, 8192] (conv_out)
+    float* d_trace_qkv_pre_       = nullptr; // [n_recr, MAX_BATCH, 8192] (pre-conv for exact conv_state rollback!)
+    float* d_trace_g_             = nullptr; // [n_recr, MAX_BATCH, 32]
+    float* d_trace_b_             = nullptr; // [n_recr, MAX_BATCH, 32]
+    float* d_trace_ple_normed_    = nullptr; // [MAX_BATCH, 8192]
+
+    // INT8 Shared-KV Cache + QSA Indexer Cache for full/QSA layers (+ MTP layer!)
+    // Cuts KV VRAM & bandwidth in half -> supports 16K-32K+ context on 8 GB RTX 2070!
+    int8_t* d_k_cache_i8_   = nullptr; // [n_full, max_ctx, 2, 256]
+    half*   d_k_scale_      = nullptr; // [n_full, max_ctx, 2]
+    int8_t* d_v_cache_i8_   = nullptr; // [n_full, max_ctx, 2, 256]
+    half*   d_v_scale_      = nullptr; // [n_full, max_ctx, 2]
+    half*   d_idx_k_raw_    = nullptr; // [n_full, max_ctx, 128]
+    half*   d_idx_k_pool_   = nullptr; // [n_full, max_ctx/4, 128]
+    int32_t* d_sel_blocks_  = nullptr; // [MAX_BATCH, 512]
+
+    // Token history + 16 MB hot Engram row cache (eliminates repeated /mnt/c 9P reads!)
+    std::vector<int32_t> tok_history_;
+    static constexpr size_t ENGRAM_CACHE_CAP = 131072; // ~11 MB RAM
+    std::unordered_map<uint64_t, std::array<uint8_t, 72>> engram_row_cache_;
+
+    // GPU Scratch buffers (sized for MAX_BATCH)
+    float*      d_embd_        = nullptr; // [MAX_BATCH, 2048]
+    float*      d_ple_embd_    = nullptr; // [MAX_BATCH, 2048]
+    float*      d_res_hc_      = nullptr; // [MAX_BATCH, 8192]
+    float*      d_xn_          = nullptr; // [MAX_BATCH, 8192]
+    float*      d_lo_inj_      = nullptr; // [MAX_BATCH, 260]
+    float*      d_lo_          = nullptr; // [MAX_BATCH, 256]
+    float*      d_inject_      = nullptr; // [MAX_BATCH, 4]
+    float*      d_gate_hc_     = nullptr; // [MAX_BATCH, 8192]
+    float*      d_cur_         = nullptr; // [MAX_BATCH, 2048]
+    float*      d_block_out_   = nullptr; // [MAX_BATCH, 2048]
+    float*      d_qkvz_        = nullptr; // [MAX_BATCH, 12288]
+    float*      d_conv_out_    = nullptr; // [MAX_BATCH, 8192]
+    float*      d_ba_          = nullptr; // [MAX_BATCH, 64]
+    float*      d_gdn_q_       = nullptr; // [MAX_BATCH, 2048]
+    float*      d_gdn_k_       = nullptr; // [MAX_BATCH, 2048]
+    float*      d_gdn_beta_    = nullptr; // [MAX_BATCH, 32]
+    float*      d_gdn_gate_    = nullptr; // [MAX_BATCH, 32]
+    float*      d_gdn_out_     = nullptr; // [MAX_BATCH, 4096]
+    float*      d_gdn_normed_  = nullptr; // [MAX_BATCH, 4096]
+    float*      d_attn_qfull_  = nullptr; // [MAX_BATCH, 8192]
+    float*      d_attn_q_      = nullptr; // [MAX_BATCH, 4096]
+    float*      d_attn_gate_   = nullptr; // [MAX_BATCH, 4096]
+    float*      d_attn_k_      = nullptr; // [MAX_BATCH, 512]
+    float*      d_attn_v_      = nullptr; // [MAX_BATCH, 512]
+    float*      d_attn_out_    = nullptr; // [MAX_BATCH, 4096]
+    float*      d_idx_q_       = nullptr; // [MAX_BATCH, 512]
+    float*      d_idx_k_       = nullptr; // [MAX_BATCH, 128]
+    float*      d_ple_key_     = nullptr; // [MAX_BATCH, 8192]
+    float*      d_ple_val_     = nullptr; // [MAX_BATCH, 2048]
+    float*      d_ple_q_       = nullptr; // [MAX_BATCH, 8192]
+    float*      d_ple_gated_   = nullptr; // [MAX_BATCH, 8192]
+    float*      d_router_log_  = nullptr; // [MAX_BATCH, 256]
+    int32_t*    d_topk_ids_    = nullptr; // [MAX_BATCH, 8]
+    float*      d_topk_w_      = nullptr; // [MAX_BATCH, 8]
+    float*      d_sh_gate_     = nullptr; // [MAX_BATCH, 512]
+    float*      d_sh_up_       = nullptr; // [MAX_BATCH, 512]
+    float*      d_sh_act_      = nullptr; // [MAX_BATCH, 512]
+    float*      d_sh_out_      = nullptr; // [MAX_BATCH, 2048]
+    float*      d_sh_scalar_   = nullptr; // [MAX_BATCH]
+    block_q8_1* d_x_q8_        = nullptr; // [MAX_BATCH, 8192/32]
+    block_q8_1* d_moe_inter_q8_= nullptr; // [MAX_BATCH * 8, 512/32]
+    ExpertGroupTask* d_hit_groups_  = nullptr; // [MAX_BATCH * 8]
+    ExpertGroupTask* d_miss_groups_ = nullptr; // [MAX_BATCH * 8]
+    float*      d_logits_      = nullptr; // [MAX_BATCH, vocab_size]
+    int32_t*    d_argmax_      = nullptr; // [MAX_BATCH]
+    float*      d_h_nextn_     = nullptr; // [MAX_BATCH, 8192]
+    float*      d_mtp_eh_      = nullptr; // [MAX_BATCH * 4, 4096]
+    float*      d_mtp_res_hc_  = nullptr; // [MAX_BATCH, 8192]
+
+    // Pinned host staging for tiny CPU<->GPU metadata (embeddings, PLE, router top-K)
+    float*      h_embd_pin_    = nullptr;
+    float*      h_ple_pin_     = nullptr;
+    int32_t*    h_topk_ids_    = nullptr;
+    float*      h_topk_w_      = nullptr;
+    int32_t*    h_argmax_      = nullptr;
+    ExpertGroupTask* h_hit_groups_  = nullptr;
+    ExpertGroupTask* h_miss_groups_ = nullptr;
+
+    ExpertCache::ResolvedBatch resolved_batch_;
+    bool         profile_active_ = false;
+    StageProfile prof_;
+
+    DeviceTensor upload_tensor(const std::string& name, bool required = true);
+    void lookup_token_embeddings(const std::vector<int32_t>& tokens, float* h_dst);
+    void compute_ple_embeddings(const std::vector<int32_t>& tokens, int pos_start, float* h_dst);
+    void run_hc_mix(const float* d_res_hc, const DeviceTensor& w_norm,
+                    const DeviceTensor& w_down_inject, const DeviceTensor& w_down,
+                    const DeviceTensor& w_inject, const DeviceTensor& w_up,
+                    float* d_cur_out, float* d_inject_out, int M);
+    void run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int M);
+    void run_layer_full_attn(int il, const float* d_cur, float* d_out, int M, int pos_start);
+    void run_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace);
+    void snapshot_recurrent_states();
+    void restore_and_replay_recurrent_states(int n_accept);
+};
