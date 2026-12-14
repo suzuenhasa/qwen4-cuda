@@ -127,6 +127,12 @@ struct Qwen4LayerWeights {
     DeviceTensor nextn_hc_head_up;
 };
 
+enum class MoEMode {
+    STREAMING_PCIE, // v4: 4-tier GPU/Pinned/RAM LRU + overlapped PCIe DMA
+    HYBRID_AVX2,    // v5: Lossless Hybrid — Ryzen AVX2 CPU-miss compute (8 KB PCIe) + LFU GPU cache!
+    VRAM_ONLY,      // v5: 100% All-in-VRAM pruned experts, ZERO PCIe, ZERO per-layer CPU sync!
+};
+
 struct GenerateOptions {
     int   max_tokens = 128;
     float temperature = 0.0f; // 0.0 = greedy
@@ -137,6 +143,8 @@ struct GenerateOptions {
     bool  use_engram = true;
     bool  stream_stdout = true;
     bool  profile = false;
+    MoEMode moe_mode = MoEMode::STREAMING_PCIE;
+    uint32_t lfu_promote_thresh = 2;
 };
 
 struct StageProfile {
@@ -200,7 +208,12 @@ public:
     const Qwen4Config& config() const { return cfg_; }
     const Qwen4Tokenizer& tokenizer() const { return tok_; }
     ExpertCache& expert_cache() { return expert_cache_; }
+    ExpertCache& mtp_expert_cache() { return mtp_expert_cache_; }
     int max_ctx() const { return max_ctx_; }
+
+    // Calibrate expert frequencies on built-in English+Code corpus (or load saved profile)
+    // and pin top experts permanently into 448 GB/s GDDR6 for 100% All-in-VRAM mode!
+    bool enable_vram_only_mode(const std::string& profile_path = "", bool force_recalibrate = false);
 
 private:
     GGUFFile       gguf_;
@@ -311,6 +324,8 @@ private:
     block_q8_1* d_moe_inter_q8_= nullptr; // [MAX_BATCH * 8, 512/32]
     ExpertGroupTask* d_hit_groups_  = nullptr; // [MAX_BATCH * 8]
     ExpertGroupTask* d_miss_groups_ = nullptr; // [MAX_BATCH * 8]
+    int32_t*         d_n_groups_    = nullptr; // [1] for zero-sync VRAM-only GPU dispatch!
+    float*           d_cpu_out_     = nullptr; // [MAX_BATCH, 2048] 8 KB/tok H2D buffer for Hybrid AVX2!
     float*      d_logits_      = nullptr; // [MAX_BATCH, vocab_size]
     int32_t*    d_argmax_      = nullptr; // [MAX_BATCH]
     float*      d_h_nextn_     = nullptr; // [MAX_BATCH, 8192]
@@ -325,8 +340,13 @@ private:
     int32_t*    h_argmax_      = nullptr;
     ExpertGroupTask* h_hit_groups_  = nullptr;
     ExpertGroupTask* h_miss_groups_ = nullptr;
+    float*           h_cur_pin_     = nullptr; // [MAX_BATCH, 2048] D2H activation for Hybrid AVX2!
+    float*           h_cpu_out_pin_ = nullptr; // [MAX_BATCH, 2048] H2D result for Hybrid AVX2!
+    block_q8_1*      h_x_q8_cpu_    = nullptr; // [MAX_BATCH, 2048/32] CPU Q8_1 scratch!
 
     ExpertCache::ResolvedBatch resolved_batch_;
+    MoEMode      cur_moe_mode_   = MoEMode::HYBRID_AVX2;
+    uint32_t     cur_lfu_thresh_ = 2;
     bool         profile_active_ = false;
     StageProfile prof_;
 

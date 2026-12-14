@@ -1,4 +1,5 @@
 #include "qwen4_model.h"
+#include "cpu_moe_avx2.h"
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -107,6 +108,9 @@ Qwen4Model::~Qwen4Model() {
     if (h_argmax_)      cudaFreeHost(h_argmax_);
     if (h_hit_groups_)  cudaFreeHost(h_hit_groups_);
     if (h_miss_groups_) cudaFreeHost(h_miss_groups_);
+    if (h_cur_pin_)     cudaFreeHost(h_cur_pin_);
+    if (h_cpu_out_pin_) cudaFreeHost(h_cpu_out_pin_);
+    if (h_x_q8_cpu_)    std::free(h_x_q8_cpu_);
 }
 
 DeviceTensor Qwen4Model::upload_tensor(const std::string& name, bool required) {
@@ -152,17 +156,22 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     double t0 = now_ms();
     max_ctx_ = max_ctx;
 
-    // Use direct pread() instead of mmap() for Shard 1: on WSL2 /mnt/c (9P) mmap faults 4 KB per RPC (~10 MB/s),
-    // whereas large pread() bursts hit 150-400+ MB/s and avoid Linux page-cache duplication!
+    // Auto-detect WSL2 9P (/mnt/*) vs native Linux ext4:
+    // On native ext4, Shard 2 Engram uses ultra-fast mmap (MADV_RANDOM, < 0.05 ms lookups!);
+    // on /mnt/* (WSL2 9P), direct pread() avoids 4 KB RPC storms.
+    bool is_wsl_9p = (model_shard1_path.rfind("/mnt/", 0) == 0);
     if (!gguf_.open_shard(model_shard1_path, /*use_mmap=*/false, /*madvise_random=*/false)) {
         return false;
     }
     if (!engram_shard2_path.empty()) {
-        if (gguf_.open_shard(engram_shard2_path, /*use_mmap=*/false, /*madvise_random=*/false)) {
-            std::printf("[qwen4] Opened Engram table shard (0 MB VRAM, O(1) pread lookup)\n");
+        bool mmap_engram = (engram_shard2_path.rfind("/mnt/", 0) != 0);
+        if (gguf_.open_shard(engram_shard2_path, /*use_mmap=*/mmap_engram, /*madvise_random=*/mmap_engram)) {
+            std::printf("[qwen4] Opened Engram table shard (0 MB VRAM, O(1) %s lookup)\n",
+                        mmap_engram ? "native mmap" : "pread");
             std::fflush(stdout);
         }
     }
+    (void)is_wsl_9p;
 
     // Parse architecture hparams from GGUF KV
     cfg_.n_layers_all   = (int)gguf_.get_u32("qwen4exp.block_count", 41);
@@ -459,6 +468,8 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     alloc_gpu(d_moe_inter_q8_, (size_t)MAX_BATCH * cfg_.n_experts_used * (cfg_.moe_inter / 32));
     alloc_gpu(d_hit_groups_,   (size_t)MAX_BATCH * cfg_.n_experts_used);
     alloc_gpu(d_miss_groups_,  (size_t)MAX_BATCH * cfg_.n_experts_used);
+    alloc_gpu(d_n_groups_,     1);
+    alloc_gpu(d_cpu_out_,      (size_t)MAX_BATCH * cfg_.hidden_size);
     alloc_gpu(d_logits_,       (size_t)MAX_BATCH * cfg_.vocab_size);
     alloc_gpu(d_argmax_,       (size_t)MAX_BATCH);
     alloc_gpu(d_h_nextn_,      (size_t)MAX_BATCH * cfg_.hc_dim);
@@ -473,6 +484,9 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     CUDA_CHECK(cudaHostAlloc(&h_argmax_,     (size_t)MAX_BATCH * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_hit_groups_,  (size_t)MAX_BATCH * cfg_.n_experts_used * sizeof(ExpertGroupTask), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_miss_groups_, (size_t)MAX_BATCH * cfg_.n_experts_used * sizeof(ExpertGroupTask), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_cur_pin_,     (size_t)MAX_BATCH * cfg_.hidden_size * sizeof(float), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_cpu_out_pin_, (size_t)MAX_BATCH * cfg_.hidden_size * sizeof(float), cudaHostAllocDefault));
+    h_x_q8_cpu_ = (block_q8_1*)std::malloc((size_t)MAX_BATCH * (cfg_.hidden_size / 32) * sizeof(block_q8_1));
 
     // Query free VRAM after backbone + KV/DeltaNet state allocation, auto-size Tier-1 GPU LRU Cache!
     size_t vram_free = 0, vram_total = 0;
@@ -754,18 +768,74 @@ void Qwen4Model::run_layer_full_attn(int il, const float* d_cur, float* d_out, i
 
 void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int M) {
     const auto& L = layers_[il];
+    bool is_mtp_layer = (il >= cfg_.n_layers_trunk);
+    ExpertCache& ecache = is_mtp_layer ? mtp_expert_cache_ : expert_cache_;
+    int cache_layer = is_mtp_layer ? (il - cfg_.n_layers_trunk) : il;
+
     double tp0 = profile_active_ ? now_ms() : 0.0;
 
+    // -----------------------------------------------------------------
+    // FAST PATH: 100% ALL-IN-VRAM ZERO-SYNC GPU DISPATCH (--vram-only)!
+    // Zero CPU syncs, zero PCIe transfers, pure 448 GB/s RTX 2070 GDDR6!
+    // -----------------------------------------------------------------
+    if (cur_moe_mode_ == MoEMode::VRAM_ONLY && ecache.is_vram_only()) {
+        q4k::linear_forward(L.ffn_gate_inp, d_cur, nullptr, d_router_log_, M, compute_stream_);
+        q4k::moe_router_topk(d_router_log_, d_topk_ids_, d_topk_w_,
+                             ecache.d_vram_mask(cache_layer),
+                             M, cfg_.n_experts, cfg_.n_experts_used, compute_stream_);
+
+        q4k::quantize_f32_to_q8_1(d_cur, d_x_q8_, M, cfg_.hidden_size, compute_stream_);
+        CUDA_CHECK(cudaMemsetAsync(d_out, 0, (size_t)M * cfg_.hidden_size * sizeof(float), compute_stream_));
+
+        // Shared Expert
+        q4k::linear_forward(L.ffn_gate_shexp, d_cur, d_x_q8_, d_sh_gate_, M, compute_stream_);
+        q4k::linear_forward(L.ffn_up_shexp,   d_cur, d_x_q8_, d_sh_up_,   M, compute_stream_);
+        q4k::silu_mul_f32(d_sh_gate_, d_sh_up_, d_sh_act_, M * cfg_.shexp_inter, compute_stream_);
+        q4k::quantize_f32_to_q8_1(d_sh_act_, d_moe_inter_q8_, M, cfg_.shexp_inter, compute_stream_);
+        q4k::linear_forward(L.ffn_down_shexp, d_sh_act_, d_moe_inter_q8_, d_sh_out_, M, compute_stream_);
+        DeviceTensor sh_g_w = L.ffn_gate_inp_shexp;
+        sh_g_w.ne1 = 1;
+        q4k::linear_forward(sh_g_w, d_cur, nullptr, d_sh_scalar_, M, compute_stream_);
+        q4k::add_gated_shexp(d_out, d_sh_out_, d_sh_scalar_, M, cfg_.hidden_size, compute_stream_);
+
+        // Build unique expert groups ENTIRELY ON GPU (0 CPU sync!) and execute in 2 launches!
+        const auto& lsrc = ecache.layer_src(cache_layer);
+        q4k::moe_build_vram_groups_gpu(
+            d_topk_ids_, d_topk_w_,
+            ecache.d_vram_slot_table(cache_layer),
+            ecache.d_pool_base(), ecache.slot_bytes(), ecache.off_up(), ecache.off_down(),
+            lsrc.gate_type, lsrc.up_type, lsrc.down_type,
+            d_hit_groups_, d_n_groups_, M, cfg_.n_experts_used, compute_stream_);
+
+        int max_g = M * cfg_.n_experts_used;
+        q4k::moe_batched_gate_up_silu_q8(d_hit_groups_, max_g, d_n_groups_, d_x_q8_, d_moe_inter_q8_,
+                                         cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
+        q4k::moe_batched_down_accum(d_hit_groups_, max_g, d_n_groups_, d_moe_inter_q8_, d_out,
+                                    cfg_.moe_inter, cfg_.hidden_size, compute_stream_);
+        if (profile_active_) {
+            CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+            prof_.moe_hit_ms += (now_ms() - tp0);
+        }
+        return;
+    }
+
+    // -----------------------------------------------------------------
+    // FULL 256-EXPERT LOSSLESS PATH (HYBRID_AVX2 or STREAMING_PCIE)
+    // -----------------------------------------------------------------
     // 1. Router logits [M, 256] (F32) + top-8 softmax
     q4k::linear_forward(L.ffn_gate_inp, d_cur, nullptr, d_router_log_, M, compute_stream_);
-    q4k::moe_router_topk(d_router_log_, d_topk_ids_, d_topk_w_, M, cfg_.n_experts, cfg_.n_experts_used, compute_stream_);
+    q4k::moe_router_topk(d_router_log_, d_topk_ids_, d_topk_w_, nullptr, M, cfg_.n_experts, cfg_.n_experts_used, compute_stream_);
 
-    // Copy tiny top-8 indices/weights to pinned host memory
+    // Copy tiny top-8 indices/weights (+ 8 KB/tok d_cur if Hybrid AVX2!) to pinned host memory
     int n_total = M * cfg_.n_experts_used;
     CUDA_CHECK(cudaMemcpyAsync(h_topk_ids_, d_topk_ids_, (size_t)n_total * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
     CUDA_CHECK(cudaMemcpyAsync(h_topk_w_,   d_topk_w_,   (size_t)n_total * sizeof(float),   cudaMemcpyDeviceToHost, compute_stream_));
+    if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
+        CUDA_CHECK(cudaMemcpyAsync(h_cur_pin_, d_cur, (size_t)M * cfg_.hidden_size * sizeof(float),
+                                   cudaMemcpyDeviceToHost, compute_stream_));
+    }
 
-    // While router D2H is finishing, quantize d_cur [M, 2048] -> Q8_1 (used by shared expert AND all routed experts!)
+    // While router D2H is finishing, quantize d_cur [M, 2048] -> Q8_1 (shared expert + GPU hit experts)
     q4k::quantize_f32_to_q8_1(d_cur, d_x_q8_, M, cfg_.hidden_size, compute_stream_);
     CUDA_CHECK(cudaMemsetAsync(d_out, 0, (size_t)M * cfg_.hidden_size * sizeof(float), compute_stream_));
 
@@ -774,14 +844,16 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
     double tp1 = profile_active_ ? now_ms() : 0.0;
     if (profile_active_) prof_.moe_route_ms += (tp1 - tp0);
 
-    // 2. Phase 1 (< 2 us CPU): Plan GPU hits vs deduplicated PCIe misses!
-    bool is_mtp_layer = (il >= cfg_.n_layers_trunk);
-    ExpertCache& ecache = is_mtp_layer ? mtp_expert_cache_ : expert_cache_;
-    int cache_layer = is_mtp_layer ? (il - cfg_.n_layers_trunk) : il;
-    ecache.plan_batch(cache_layer, h_topk_ids_, h_topk_w_, M, cfg_.n_experts_used, resolved_batch_);
+    // 2. Plan GPU hits vs misses
+    if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
+        ecache.plan_batch_hybrid(cache_layer, h_topk_ids_, h_topk_w_, M, cfg_.n_experts_used,
+                                 cur_lfu_thresh_, resolved_batch_);
+    } else {
+        ecache.plan_batch(cache_layer, h_topk_ids_, h_topk_w_, M, cfg_.n_experts_used, resolved_batch_);
+    }
 
     // 3. OVERLAP LAUNCH ON compute_stream IMMEDIATELY:
-    //    (a) Shared Expert (ffn_gate/up/down_shexp + sigmoid gate)
+    //    (a) Shared Expert
     q4k::linear_forward(L.ffn_gate_shexp, d_cur, d_x_q8_, d_sh_gate_, M, compute_stream_);
     q4k::linear_forward(L.ffn_up_shexp,   d_cur, d_x_q8_, d_sh_up_,   M, compute_stream_);
     q4k::silu_mul_f32(d_sh_gate_, d_sh_up_, d_sh_act_, M * cfg_.shexp_inter, compute_stream_);
@@ -792,15 +864,15 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
     q4k::linear_forward(sh_g_w, d_cur, nullptr, d_sh_scalar_, M, compute_stream_);
     q4k::add_gated_shexp(d_out, d_sh_out_, d_sh_scalar_, M, cfg_.hidden_size, compute_stream_);
 
-    //    (b) ALL GPU-resident HIT expert groups on compute_stream (reads each unique expert ONCE!)
+    //    (b) ALL GPU-resident HIT expert groups on compute_stream (448 GB/s GDDR6!)
     int n_hits = (int)resolved_batch_.hit_groups.size();
     if (n_hits > 0) {
         std::memcpy(h_hit_groups_, resolved_batch_.hit_groups.data(), (size_t)n_hits * sizeof(ExpertGroupTask));
         CUDA_CHECK(cudaMemcpyAsync(d_hit_groups_, h_hit_groups_, (size_t)n_hits * sizeof(ExpertGroupTask),
                                    cudaMemcpyHostToDevice, compute_stream_));
-        q4k::moe_batched_gate_up_silu_q8(d_hit_groups_, n_hits, d_x_q8_, d_moe_inter_q8_,
+        q4k::moe_batched_gate_up_silu_q8(d_hit_groups_, n_hits, nullptr, d_x_q8_, d_moe_inter_q8_,
                                          cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
-        q4k::moe_batched_down_accum(d_hit_groups_, n_hits, d_moe_inter_q8_, d_out,
+        q4k::moe_batched_down_accum(d_hit_groups_, n_hits, nullptr, d_moe_inter_q8_, d_out,
                                     cfg_.moe_inter, cfg_.hidden_size, compute_stream_);
     }
     if (profile_active_) {
@@ -810,22 +882,42 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
         tp1 = tp2;
     }
 
-    // 4. SIMULTANEOUSLY ON CPU + copy_stream: Fetch MISS experts over PCIe 3.0 DMA!
-    if (!resolved_batch_.fetches.empty()) {
+    // 4. SIMULTANEOUSLY ON CPU (overlapped with GPU Shared + Hit Experts!):
+    if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
+        if (!resolved_batch_.cpu_groups.empty()) {
+            std::memset(h_cpu_out_pin_, 0, (size_t)M * cfg_.hidden_size * sizeof(float));
+            cpu_moe::quantize_f32_to_q8_1_cpu(h_cur_pin_, h_x_q8_cpu_, M, cfg_.hidden_size);
+            ecache.execute_cpu_misses_avx2(
+                resolved_batch_, h_x_q8_cpu_,
+                cfg_.hidden_size, cfg_.moe_inter, cfg_.hidden_size,
+                h_cpu_out_pin_, copy_stream_);
+            double tp3 = profile_active_ ? now_ms() : 0.0;
+            if (profile_active_) prof_.moe_fetch_ms += (tp3 - tp1);
+
+            // Upload ONLY M x 8 KB over PCIe (200x less than 1.62 MiB/expert!) and add to d_out!
+            // Use synchronous H2D for this tiny 8-32 KB buffer so next layer's memset(h_cpu_out_pin_) never races!
+            CUDA_CHECK(cudaMemcpy(d_cpu_out_, h_cpu_out_pin_, (size_t)M * cfg_.hidden_size * sizeof(float),
+                                  cudaMemcpyHostToDevice));
+            q4k::add_f32_inplace(d_out, d_cpu_out_, M * cfg_.hidden_size, compute_stream_);
+            if (profile_active_) {
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+                prof_.moe_wait_ms += (now_ms() - tp3);
+            }
+        }
+    } else if (!resolved_batch_.fetches.empty()) {
         ecache.execute_prefetch(resolved_batch_, copy_stream_, dma_done_event_);
         double tp3 = profile_active_ ? now_ms() : 0.0;
         if (profile_active_) prof_.moe_fetch_ms += (tp3 - tp1);
 
-        // Wait only for DMA completion, then compute all MISS expert groups in ONE batched pair of launches!
         CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, dma_done_event_, 0));
 
         int n_misses = (int)resolved_batch_.miss_groups.size();
         std::memcpy(h_miss_groups_, resolved_batch_.miss_groups.data(), (size_t)n_misses * sizeof(ExpertGroupTask));
         CUDA_CHECK(cudaMemcpyAsync(d_miss_groups_, h_miss_groups_, (size_t)n_misses * sizeof(ExpertGroupTask),
                                    cudaMemcpyHostToDevice, compute_stream_));
-        q4k::moe_batched_gate_up_silu_q8(d_miss_groups_, n_misses, d_x_q8_, d_moe_inter_q8_,
+        q4k::moe_batched_gate_up_silu_q8(d_miss_groups_, n_misses, nullptr, d_x_q8_, d_moe_inter_q8_,
                                          cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
-        q4k::moe_batched_down_accum(d_miss_groups_, n_misses, d_moe_inter_q8_, d_out,
+        q4k::moe_batched_down_accum(d_miss_groups_, n_misses, nullptr, d_moe_inter_q8_, d_out,
                                     cfg_.moe_inter, cfg_.hidden_size, compute_stream_);
         if (profile_active_) {
             CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
@@ -844,6 +936,11 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
     if (M <= 0 || M > MAX_BATCH) {
         std::fprintf(stderr, "[qwen4] Invalid batch M=%d (max %d)\n", M, MAX_BATCH);
         std::abort();
+    }
+
+    // Ensure any background LFU GPU promotions from the previous step completed before reusing their slots!
+    if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
+        CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
     }
 
     double te0 = profile_active_ ? now_ms() : 0.0;
@@ -947,6 +1044,9 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
 
 int32_t Qwen4Model::forward_mtp_batch(const std::vector<int32_t>& tokens, int pos_start,
                                       float* d_h_nextn_io, bool compute_next_tok) {
+    if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
+        CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+    }
     int M = (int)tokens.size();
     int il = cfg_.n_layers_trunk; // layer 40
     const auto& L = layers_[il];
@@ -1052,6 +1152,8 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
                                           GenerateStats& stats) {
     stats = GenerateStats{};
     stats.prompt_tokens = (int)prompt_tokens.size();
+    cur_moe_mode_   = opts.moe_mode;
+    cur_lfu_thresh_ = opts.lfu_promote_thresh;
     reset_state();
     expert_cache_.reset_stats();
     if (cfg_.has_mtp) mtp_expert_cache_.reset_stats();
@@ -1229,4 +1331,74 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
     stats.profile = prof_;
     cfg_.has_engram = saved_engram;
     return generated;
+}
+
+bool Qwen4Model::enable_vram_only_mode(const std::string& profile_path, bool force_recalibrate) {
+    bool loaded_trunk = false;
+    std::string mtp_path = profile_path.empty() ? "" : (profile_path + ".mtp");
+
+    if (!force_recalibrate && !profile_path.empty()) {
+        loaded_trunk = expert_cache_.load_freq_profile(profile_path);
+        if (cfg_.has_mtp && loaded_trunk) (void)mtp_expert_cache_.load_freq_profile(mtp_path);
+        if (loaded_trunk) {
+            std::printf("[vram-only] Loaded expert frequency profile from %s\n", profile_path.c_str());
+        }
+    }
+
+    if (!loaded_trunk) {
+        // Check if we already have rich frequency stats from prior runs (>= 50k lookups)
+        uint64_t total_f = 0;
+        for (uint32_t v : expert_cache_.frequencies()) total_f += v;
+
+        if (total_f < 50000 || force_recalibrate) {
+            std::printf("[vram-only] Calibrating top English + Code experts (1-time pass, fast!)...\n");
+            std::fflush(stdout);
+            expert_cache_.reset_frequencies();
+            if (cfg_.has_mtp) mtp_expert_cache_.reset_frequencies();
+
+            // Diverse English + C++ + Python + Systems + Math calibration prompts
+            const std::vector<std::string> calib_texts = {
+                "The quick brown fox jumps over the lazy dog. In computer science, Mixture-of-Experts models route each token to a sparse subset of feed-forward networks, drastically reducing FLOPs per token while maintaining high parameter capacity. Modern architectures combine linear attention like Gated DeltaNet with periodic sparse full-attention layers.",
+                "```cpp\n#include <atomic>\n#include <vector>\n#include <memory>\ntemplate <typename T, size_t N>\nclass RingBuffer {\n    alignas(64) std::atomic<size_t> head_{0};\n    alignas(64) std::atomic<size_t> tail_{0};\n    T buf_[N];\npublic:\n    bool push(const T& item) {\n        size_t h = head_.load(std::memory_order_relaxed);\n        size_t next = (h + 1) & (N - 1);\n        if (next == tail_.load(std::memory_order_acquire)) return false;\n        buf_[h] = item;\n        head_.store(next, std::memory_order_release);\n        return true;\n    }\n};\n```",
+                "def quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[len(arr) // 2]\n    left = [x for x in arr if x < pivot]\n    mid = [x for x in arr if x == pivot]\n    right = [x for x in arr if x > pivot]\n    return quicksort(left) + mid + quicksort(right)\n# Time complexity: O(n log n) average, O(n^2) worst case.",
+                "To solve the differential equation dy/dx + 2y = e^(-x), we multiply by the integrating factor mu(x) = e^(2x), yielding d/dx(e^(2x) y) = e^x. Integrating both sides gives e^(2x) y = e^x + C, so y(x) = e^(-x) + C e^(-2x). Explain clearly step by step how this generalizes to linear ODEs."
+            };
+
+            MoEMode saved_mode = cur_moe_mode_;
+            cur_moe_mode_ = MoEMode::HYBRID_AVX2;
+            cur_lfu_thresh_ = 2;
+
+            for (const auto& txt : calib_texts) {
+                reset_state();
+                auto ids = tok_.encode(txt, true);
+                int pos = 0;
+                while (pos < (int)ids.size()) {
+                    int chunk = std::min(MAX_BATCH, (int)ids.size() - pos);
+                    std::vector<int32_t> sub(ids.begin() + pos, ids.begin() + pos + chunk);
+                    forward_trunk(sub, pos, true, false, nullptr, cfg_.has_mtp ? d_h_nextn_ : nullptr);
+                    if (cfg_.has_mtp && pos + chunk > 1) {
+                        int p_end = std::min(pos + chunk, (int)ids.size() - 1);
+                        int m_mtp = p_end - pos;
+                        if (m_mtp > 0) {
+                            std::vector<int32_t> mt(ids.begin() + pos + 1, ids.begin() + pos + 1 + m_mtp);
+                            forward_mtp_batch(mt, pos, d_h_nextn_, false);
+                        }
+                    }
+                    pos += chunk;
+                }
+            }
+            cur_moe_mode_ = saved_mode;
+            if (!profile_path.empty()) {
+                expert_cache_.save_freq_profile(profile_path);
+                if (cfg_.has_mtp) mtp_expert_cache_.save_freq_profile(mtp_path);
+                std::printf("[vram-only] Saved calibration profile to %s\n", profile_path.c_str());
+            }
+        }
+    }
+
+    if (!expert_cache_.pin_top_experts_to_vram()) return false;
+    if (cfg_.has_mtp) {
+        if (!mtp_expert_cache_.pin_top_experts_to_vram()) return false;
+    }
+    return true;
 }

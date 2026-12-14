@@ -1,4 +1,5 @@
 #include "kernels.cuh"
+#include "cpu_moe_avx2.h"
 #include "ggml_quants.h"
 #include <cstdio>
 #include <cstdlib>
@@ -325,6 +326,57 @@ static bool test_gqa_i8_flash_decoding() {
     return ok;
 }
 
+static bool test_cpu_avx2_quant_dot(GGMLType wtype, int N, int K) {
+    std::mt19937 rng(4321 + (int)wtype * 31);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> f_dist(-1.0f, 1.0f);
+
+    size_t row_bytes = ggml_row_nbytes(wtype, K);
+    std::vector<uint8_t> h_w(row_bytes * N);
+    for (auto& b : h_w) b = (uint8_t)byte_dist(rng);
+
+    if (wtype == GGML_TYPE_Q8_0) {
+        auto* blks = (block_q8_0*)h_w.data();
+        for (int i = 0; i < N * (K / 32); ++i) blks[i].d = f32_to_f16_host(0.02f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ4_XS) {
+        auto* blks = (block_iq4_xs*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.005f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_Q4_K) {
+        auto* blks = (block_q4_K*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) {
+            blks[i].d    = f32_to_f16_host(0.01f * (1 + (i % 4)));
+            blks[i].dmin = f32_to_f16_host(0.01f * (1 + (i % 3)));
+        }
+    } else if (wtype == GGML_TYPE_Q5_K) {
+        auto* blks = (block_q5_K*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) {
+            blks[i].d    = f32_to_f16_host(0.01f * (1 + (i % 4)));
+            blks[i].dmin = f32_to_f16_host(0.01f * (1 + (i % 3)));
+        }
+    }
+
+    std::vector<float> h_x(K);
+    for (auto& v : h_x) v = f_dist(rng);
+
+    std::vector<block_q8_1> x_q8(K / 32);
+    cpu_moe::quantize_f32_to_q8_1_cpu(h_x.data(), x_q8.data(), 1, K);
+
+    std::vector<float> w_row_f(K), h_ref(N), h_got(N);
+    for (int r = 0; r < N; ++r) {
+        dequant_row_host(wtype, h_w.data() + (size_t)r * row_bytes, w_row_f.data(), K);
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) acc += double(w_row_f[k]) * double(h_x[k]);
+        h_ref[r] = (float)acc;
+        h_got[r] = cpu_moe::dot_row_avx2(wtype, h_w.data() + (size_t)r * row_bytes, x_q8.data(), K);
+    }
+
+    float rel = rel_l2_err(h_ref, h_got);
+    bool ok = (rel < 0.015f);
+    std::printf("  [CPU AVX2 %-6s N=%d K=%d] rel_L2 = %.6f -> %s\n",
+                ggml_type_name(wtype), N, K, rel, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::printf("=== qwen4-cuda Kernel Mathematical Verification Suite ===\n");
     bool all_ok = true;
@@ -337,6 +389,9 @@ int main() {
     all_ok &= test_deltanet_batch_equivalence();
     all_ok &= test_ple_dilated_conv_equivalence();
     all_ok &= test_gqa_i8_flash_decoding();
+    for (GGMLType t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
+        all_ok &= test_cpu_avx2_quant_dot(t, 64, 512);
+    }
 
     std::printf("=== RESULT: %s ===\n", all_ok ? "ALL TESTS PASSED!" : "FAILURE DETECTED!");
     return all_ok ? 0 : 1;

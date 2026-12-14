@@ -1,12 +1,16 @@
 #include "expert_cache.h"
+#include "cpu_moe_avx2.h"
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <algorithm>
 #include <unordered_map>
 
 ExpertCache::~ExpertCache() {
     stop_workers();
     if (d_pool_) cudaFree(d_pool_);
+    if (d_vram_mask_) cudaFree(d_vram_mask_);
+    if (d_vram_slot_table_) cudaFree(d_vram_slot_table_);
     if (h_stage_) cudaFreeHost(h_stage_);
     if (h_pin_pool_) cudaFreeHost(h_pin_pool_);
     if (h_ram_pool_) std::free(h_ram_pool_);
@@ -146,6 +150,7 @@ bool ExpertCache::init(const GGUFFile& gguf,
     CUDA_CHECK(cudaMalloc(&d_pool_, gpu_bytes));
 
     gpu_slot_of_.assign(total_experts, -1);
+    freq_.assign(total_experts, 0u);
     gpu_key_of_.assign(n_gpu_slots_, -1);
     gpu_prev_.resize(n_gpu_slots_);
     gpu_next_.resize(n_gpu_slots_);
@@ -319,6 +324,7 @@ void ExpertCache::plan_batch(
             int exp = h_topk_ids[m * K + k];
             float w = h_topk_weights[m * K + k];
             int key = layer * n_experts_ + exp;
+            freq_[key]++;
             stats_.total_lookups++;
             int slot = gpu_slot_of_[key];
             if (slot >= 0) {
@@ -454,4 +460,256 @@ void ExpertCache::execute_prefetch(
     }
 
     CUDA_CHECK(cudaEventRecord(dma_done_event, copy_stream));
+}
+
+const uint8_t* ExpertCache::get_or_load_ram_expert(int layer, int exp, uint8_t* fallback_buf) {
+    int key = layer * n_experts_ + exp;
+    if (n_ram_slots_ > 0) {
+        std::lock_guard<std::mutex> lk(ram_lru_mtx_);
+        int rs = ram_slot_of_[key];
+        if (rs >= 0) {
+            stats_.ram_hits++;
+            lru_touch(ram_prev_, ram_next_, ram_lru_head_, ram_lru_tail_, rs);
+            return h_ram_pool_ + (size_t)rs * slot_bytes_;
+        }
+    }
+    // Tier-3 disk read directly into a newly allocated Tier-2 RAM slot (zero extra copy!)
+    const auto& s = srcs_[layer];
+    int dst_rs = -1;
+    if (n_ram_slots_ > 0) {
+        std::lock_guard<std::mutex> lk(ram_lru_mtx_);
+        dst_rs = pick_ram_victim();
+        ram_key_of_[dst_rs] = key;
+        ram_slot_of_[key] = dst_rs;
+        lru_touch(ram_prev_, ram_next_, ram_lru_head_, ram_lru_tail_, dst_rs);
+        stats_.disk_reads++;
+    } else {
+        std::lock_guard<std::mutex> lk(ram_lru_mtx_);
+        stats_.disk_reads++;
+    }
+    uint8_t* dst = (dst_rs >= 0) ? (h_ram_pool_ + (size_t)dst_rs * slot_bytes_) : fallback_buf;
+    gguf_->read_tensor_slice(*s.gate_ti, (size_t)exp * s.gate_exp_bytes, dst,             s.gate_exp_bytes);
+    gguf_->read_tensor_slice(*s.up_ti,   (size_t)exp * s.up_exp_bytes,   dst + off_up_,   s.up_exp_bytes);
+    gguf_->read_tensor_slice(*s.down_ti, (size_t)exp * s.down_exp_bytes, dst + off_down_, s.down_exp_bytes);
+    return dst;
+}
+
+void ExpertCache::plan_batch_hybrid(
+        int layer,
+        const int32_t* h_topk_ids,
+        const float*   h_topk_weights,
+        int M, int K,
+        uint32_t lfu_promote_thresh,
+        ResolvedBatch& out) {
+    out.hit_groups.clear();
+    out.miss_groups.clear();
+    out.fetches.clear();
+    out.cpu_groups.clear();
+    out.layer = layer;
+
+    cur_epoch_++;
+
+    int16_t hit_gidx[256];
+    int16_t cpu_gidx[256];
+    std::memset(hit_gidx, -1, sizeof(hit_gidx));
+    std::memset(cpu_gidx, -1, sizeof(cpu_gidx));
+
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            int exp = h_topk_ids[m * K + k];
+            float w = h_topk_weights[m * K + k];
+            int key = layer * n_experts_ + exp;
+            uint32_t f = ++freq_[key];
+            stats_.total_lookups++;
+
+            int slot = gpu_slot_of_[key];
+            if (slot >= 0) {
+                stats_.gpu_hits++;
+                gpu_epoch_[slot] = cur_epoch_;
+                lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, slot);
+                int16_t gi = hit_gidx[exp];
+                if (gi < 0) {
+                    gi = (int16_t)out.hit_groups.size();
+                    hit_gidx[exp] = gi;
+                    out.hit_groups.push_back(make_group_template(layer, slot));
+                }
+                auto& grp = out.hit_groups[gi];
+                grp.tok_idx[grp.n_toks] = m;
+                grp.weight[grp.n_toks]  = w;
+                grp.n_toks++;
+            } else {
+                stats_.gpu_misses++;
+                int16_t gi = cpu_gidx[exp];
+                if (gi < 0) {
+                    gi = (int16_t)out.cpu_groups.size();
+                    cpu_gidx[exp] = gi;
+                    CpuExpertGroup cg{};
+                    cg.exp = exp;
+                    cg.n_toks = 0;
+                    cg.promote_gpu_slot = -1;
+
+                    // LFU-protected admission: promote to GPU VRAM if slot is empty OR freq >= thresh
+                    // AND beats the LRU victim's frequency (protects genuinely hot experts!)
+                    int cand = gpu_lru_tail_;
+                    while (cand >= 0 && gpu_epoch_[cand] == cur_epoch_) cand = gpu_prev_[cand];
+                    if (cand >= 0) {
+                        int old_key = gpu_key_of_[cand];
+                        bool is_empty = (old_key < 0);
+                        bool hotter = is_empty || (f >= lfu_promote_thresh && f >= freq_[old_key]);
+                        if (hotter) {
+                            if (old_key >= 0) gpu_slot_of_[old_key] = -1;
+                            gpu_key_of_[cand] = key;
+                            gpu_slot_of_[key] = cand;
+                            gpu_epoch_[cand] = cur_epoch_;
+                            lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, cand);
+                            cg.promote_gpu_slot = cand;
+                        }
+                    }
+                    out.cpu_groups.push_back(cg);
+                }
+                auto& cg = out.cpu_groups[gi];
+                cg.tok_idx[cg.n_toks] = m;
+                cg.weight[cg.n_toks]  = w;
+                cg.n_toks++;
+            }
+        }
+    }
+
+    int hit_cursor = 0;
+    for (auto& grp : out.hit_groups) {
+        grp.inter_base = hit_cursor;
+        hit_cursor += grp.n_toks;
+    }
+}
+
+void ExpertCache::execute_cpu_misses_avx2(
+        const ResolvedBatch& batch,
+        const block_q8_1* h_x_q8,
+        int K_dim, int inter_dim, int D_dim,
+        float* h_cpu_out,
+        cudaStream_t copy_stream) {
+    if (batch.cpu_groups.empty()) return;
+
+    const auto& s = srcs_[batch.layer];
+    auto pfor = [&](int n_tasks, const std::function<void(int)>& fn) {
+        parallel_for(n_tasks, fn);
+    };
+
+    // Prefetch any Tier-3 disk misses into Tier-2 RAM in parallel first!
+    int n_cg = (int)batch.cpu_groups.size();
+    const uint8_t* ptrs[64];
+    parallel_for(n_cg, [&](int i) {
+        uint8_t* fb = h_stage_ + (size_t)(i % MAX_STAGE_SLOTS) * slot_bytes_;
+        ptrs[i] = get_or_load_ram_expert(batch.layer, batch.cpu_groups[i].exp, fb);
+    });
+
+    // Compute each missed expert across ALL 8 Ryzen AVX2 cores directly in RAM!
+    for (int i = 0; i < n_cg; ++i) {
+        const auto& cg = batch.cpu_groups[i];
+        const uint8_t* base = ptrs[i];
+        stats_.cpu_avx2_evals++;
+
+        // Kick off background async promotion to GPU VRAM if LFU-admitted (race-free staging ring!)
+        if (cg.promote_gpu_slot >= 0 && copy_stream != nullptr) {
+            if (stage_in_flight_ >= MAX_STAGE_SLOTS - 2) {
+                CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+                stage_in_flight_ = 0;
+            }
+            int st_idx = stage_ring_cursor_;
+            stage_ring_cursor_ = (stage_ring_cursor_ + 1) % MAX_STAGE_SLOTS;
+            stage_in_flight_++;
+            uint8_t* st = h_stage_ + (size_t)st_idx * slot_bytes_;
+            std::memcpy(st, base, slot_bytes_);
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_pool_ + (size_t)cg.promote_gpu_slot * slot_bytes_,
+                st, slot_bytes_, cudaMemcpyHostToDevice, copy_stream));
+            stats_.unique_pcie_fetches++;
+            stats_.pcie_bytes += slot_bytes_;
+        }
+
+        cpu_moe::run_expert_avx2(
+            base,             s.gate_type,
+            base + off_up_,   s.up_type,
+            base + off_down_, s.down_type,
+            h_x_q8, cg.tok_idx, cg.weight, cg.n_toks,
+            K_dim, inter_dim, D_dim, h_cpu_out, pfor);
+    }
+}
+
+bool ExpertCache::save_freq_profile(const std::string& path) const {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint32_t hdr[2] = { (uint32_t)n_layers_, (uint32_t)n_experts_ };
+    f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    f.write(reinterpret_cast<const char*>(freq_.data()), (std::streamsize)(freq_.size() * sizeof(uint32_t)));
+    return (bool)f;
+}
+
+bool ExpertCache::load_freq_profile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint32_t hdr[2] = {};
+    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if ((int)hdr[0] != n_layers_ || (int)hdr[1] != n_experts_) return false;
+    f.read(reinterpret_cast<char*>(freq_.data()), (std::streamsize)(freq_.size() * sizeof(uint32_t)));
+    return (bool)f;
+}
+
+bool ExpertCache::pin_top_experts_to_vram(const std::vector<uint32_t>* custom_freq) {
+    // Also ensure any pending async copy_stream promotions are flushed cleanly before pin_top_experts_to_vram
+    stage_in_flight_ = 0;
+    const auto& fr = custom_freq ? *custom_freq : freq_;
+    int per_layer = std::max(8, std::min(n_experts_, n_gpu_slots_ / n_layers_));
+    int total_pin = per_layer * n_layers_;
+
+    std::vector<uint8_t> h_mask((size_t)n_layers_ * n_experts_, 0);
+    std::vector<int32_t> h_slots((size_t)n_layers_ * n_experts_, -1);
+
+    // Reset GPU LRU mapping cleanly to pinned layout
+    std::fill(gpu_slot_of_.begin(), gpu_slot_of_.end(), -1);
+    std::fill(gpu_key_of_.begin(),  gpu_key_of_.end(),  -1);
+
+    std::printf("[vram-only] Pinning top %d experts/layer (%d total = %.2f GiB) permanently in 448 GB/s GDDR6...\n",
+                per_layer, total_pin, (double)total_pin * slot_bytes_ / (1024.0 * 1024.0 * 1024.0));
+    std::fflush(stdout);
+
+    int slot = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        std::vector<int> order(n_experts_);
+        for (int e = 0; e < n_experts_; ++e) order[e] = e;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return fr[l * n_experts_ + a] > fr[l * n_experts_ + b];
+        });
+
+        // Load this layer's `per_layer` top experts in parallel across 8 threads, then copy to GDDR6!
+        int cur_base = slot;
+        for (int i = 0; i < per_layer; i += 32) {
+            int chunk = std::min(32, per_layer - i);
+            parallel_for(chunk, [&](int j) {
+                int e = order[i + j];
+                uint8_t* st = h_stage_ + (size_t)j * slot_bytes_;
+                load_expert_to_buf(l, e, st);
+            });
+            for (int j = 0; j < chunk; ++j) {
+                int e = order[i + j];
+                int sidx = cur_base + i + j;
+                int key = l * n_experts_ + e;
+                CUDA_CHECK(cudaMemcpy(d_pool_ + (size_t)sidx * slot_bytes_,
+                                      h_stage_ + (size_t)j * slot_bytes_,
+                                      slot_bytes_, cudaMemcpyHostToDevice));
+                gpu_slot_of_[key] = sidx;
+                gpu_key_of_[sidx] = key;
+                h_mask[key]  = 1;
+                h_slots[key] = sidx;
+            }
+        }
+        slot += per_layer;
+    }
+
+    if (!d_vram_mask_)       CUDA_CHECK(cudaMalloc(&d_vram_mask_,       h_mask.size()));
+    if (!d_vram_slot_table_) CUDA_CHECK(cudaMalloc(&d_vram_slot_table_, h_slots.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_vram_mask_,       h_mask.data(),  h_mask.size(),                   cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_vram_slot_table_, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    vram_only_mode_ = true;
+    return true;
 }

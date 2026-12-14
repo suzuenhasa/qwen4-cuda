@@ -222,35 +222,56 @@ void qsa_indexer_update_and_select(
 // 7. MoE & Shared Expert Ops
 // -------------------------------------------------------------------------
 // Router softmax + top-K (K=8) + weight renormalization
+// Optional `allowed_mask` [n_experts]: if non-null, masks out non-resident experts (0) for 100% VRAM-only mode!
 void moe_router_topk(
-    const float* logits,      // [M, 256]
-    int32_t*     topk_ids,    // [M, K]
-    float*       topk_weights,// [M, K]
+    const float*   logits,      // [M, 256]
+    int32_t*       topk_ids,    // [M, K]
+    float*         topk_weights,// [M, K]
+    const uint8_t* allowed_mask,// optional [256] (nullptr = all 256 allowed)
     int M, int n_experts, int K, cudaStream_t stream);
 
-// Fused SiLU(gate) * up -> act_mid [M, inter], plus optional Q8_1 quantization
+// Elementwise add: dst[i] += src[i] (used to fuse 8 KB Ryzen AVX2 cold-miss output into GPU d_out!)
+void add_f32_inplace(float* dst, const float* src, int n, cudaStream_t stream);
+
+// Fused SiLU(gate) * up -> act_mid [M, inter]
 void silu_mul_f32(const float* gate, const float* up, float* out, int n, cudaStream_t stream);
 
 // Add sigmoid-gated shared expert: out[m, d] += shexp[m, d] * sigmoid(sh_gate[m])
 void add_gated_shexp(float* out, const float* shexp, const float* sh_gate,
                      int M, int D, cudaStream_t stream);
 
-// Batched MoE Phase 1: for G unique expert groups, read each expert ONCE and compute
-// SiLU(gate(x)) * up(x) + Q8_1 quant for ALL tokens sharing that expert in ONE launch!
+// Zero-sync GPU-side grouped task builder for 100% All-in-VRAM mode!
+// Groups (M x K) topk_ids by unique expert entirely on GPU -> zero CPU sync across all 40 layers!
+void moe_build_vram_groups_gpu(
+    const int32_t*   d_topk_ids,      // [M, K]
+    const float*     d_topk_weights,  // [M, K]
+    const int32_t*   d_slot_table,    // [256] -> gpu_slot or -1
+    const uint8_t*   d_pool_base,
+    size_t           slot_bytes,
+    size_t           off_up,
+    size_t           off_down,
+    GGMLType         gate_type,
+    GGMLType         up_type,
+    GGMLType         down_type,
+    ExpertGroupTask* d_groups_out,    // [M * K]
+    int32_t*         d_n_groups_out,  // [1]
+    int M, int K, cudaStream_t stream);
+
+// Batched MoE Phase 1 & 2 supporting optional GPU-side `d_n_groups` pointer (nullptr -> use host n_groups)
 void moe_batched_gate_up_silu_q8(
     const ExpertGroupTask* d_groups,
-    int                    n_groups,
+    int                    max_groups,
+    const int32_t*         d_n_groups,   // optional GPU count (nullptr -> max_groups)
     const block_q8_1*      x_q8,         // [M, K/32]
     block_q8_1*            inter_q8,     // [total_pairs, inter/32]
     int                    K,            // 2048
     int                    inter,        // 512
     cudaStream_t           stream);
 
-// Batched MoE Phase 2: for G unique expert groups, read `down` ONCE and accumulate
-// weight[k] * down(inter_q8[inter_base + k]) into out[tok_idx[k], D] in ONE launch!
 void moe_batched_down_accum(
     const ExpertGroupTask* d_groups,
-    int                    n_groups,
+    int                    max_groups,
+    const int32_t*         d_n_groups,   // optional GPU count (nullptr -> max_groups)
     const block_q8_1*      inter_q8,     // [total_pairs, inter/32]
     float*                 out,          // [M, D]
     int                    inter,        // 512

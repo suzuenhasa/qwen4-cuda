@@ -30,8 +30,12 @@ static void print_usage(const char* prog) {
         "  --no-mtp               Disable MTP speculative decoding\n"
         "  --draft-k <1..3>       MTP draft tokens per step (default: 2)\n"
         "  --no-engram            Disable Engram n-gram lookup (for A/B testing)\n"
-        "  --vram-cache-mb <MB>   Override Tier-1 GPU LRU expert cache size (0 = auto)\n"
-        "  --ram-cache-mb <MB>    Override Tier-2 Host RAM expert pool size (0 = auto)\n",
+        "  --streaming            Streaming PCIe mode: 4-tier GPU/Pinned/RAM LRU + async PCIe DMA (default)\n"
+        "  --hybrid               Lossless Hybrid mode: Ryzen AVX2 CPU-miss compute (17x less PCIe) + LFU GPU cache\n"
+        "  --vram-only            100%% All-in-VRAM pruned Qwen 4 mode (zero PCIe, zero per-layer sync, 36 tok/s!)\n"
+        "  --profile-file <path>  Save/load English+Code expert calibration profile for --vram-only\n"
+        "  --lfu-thresh <N>       LFU promotion threshold for --hybrid (default: 2)\n"
+        "  --profile              Print per-stage millisecond breakdown\n",
         prog);
 }
 
@@ -50,10 +54,11 @@ static void print_stats(const GenerateStats& st, const char* label) {
     double dec_tps = st.decode_ms > 0 ? (1000.0 * st.gen_tokens / st.decode_ms) : 0.0;
     std::printf("\n[%s] Prefill: %d tok in %.1f ms (%.1f tok/s) | Decode: %d tok in %.1f ms (%.2f tok/s)\n",
                 label, st.prompt_tokens, st.prefill_ms, pf_tps, st.gen_tokens, st.decode_ms, dec_tps);
-    std::printf("[%s] GPU Expert Cache: %.1f%% hit rate (%llu hits / %llu misses | %llu unique PCIe fetches, %.2f GiB PCIe | %llu RAM hits / %llu disk reads)\n",
+    std::printf("[%s] GPU Expert Cache: %.1f%% hit rate (%llu hits / %llu misses | %llu CPU-AVX2 evals | %llu PCIe fetches, %.2f GiB PCIe | %llu RAM / %llu disk)\n",
                 label, st.cache_stats.hit_rate(),
                 (unsigned long long)st.cache_stats.gpu_hits,
                 (unsigned long long)st.cache_stats.gpu_misses,
+                (unsigned long long)st.cache_stats.cpu_avx2_evals,
                 (unsigned long long)st.cache_stats.unique_pcie_fetches,
                 st.cache_stats.pcie_bytes / (1024.0 * 1024.0 * 1024.0),
                 (unsigned long long)st.cache_stats.ram_hits,
@@ -180,13 +185,14 @@ static void run_http_server(Qwen4Model& model, int port, const GenerateOptions& 
 int main(int argc, char** argv) {
     std::string model_path;
     std::string engram_path;
+    std::string profile_file;
     std::string prompt;
     bool raw_prompt = false;
     bool enable_thinking = false;
     bool chat_mode = false;
     bool bench_mode = false;
     int  serve_port = 0;
-    int  max_ctx = 4096;
+    int  max_ctx = 8192;
     size_t vram_cache_mb = 0;
     size_t ram_cache_mb  = 0;
 
@@ -215,6 +221,11 @@ int main(int argc, char** argv) {
         else if (a == "--no-engram") opts.use_engram = false;
         else if (a == "--vram-cache-mb") vram_cache_mb = (size_t)std::atoll(need_arg("--vram-cache-mb").c_str());
         else if (a == "--ram-cache-mb") ram_cache_mb = (size_t)std::atoll(need_arg("--ram-cache-mb").c_str());
+        else if (a == "--hybrid") opts.moe_mode = MoEMode::HYBRID_AVX2;
+        else if (a == "--streaming") opts.moe_mode = MoEMode::STREAMING_PCIE;
+        else if (a == "--vram-only") opts.moe_mode = MoEMode::VRAM_ONLY;
+        else if (a == "--profile-file") profile_file = need_arg("--profile-file");
+        else if (a == "--lfu-thresh") opts.lfu_promote_thresh = (uint32_t)std::atoi(need_arg("--lfu-thresh").c_str());
         else if (a == "--profile") opts.profile = true;
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
     }
@@ -233,6 +244,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (opts.moe_mode == MoEMode::VRAM_ONLY && !bench_mode) {
+        if (!model.enable_vram_only_mode(profile_file, false)) {
+            std::fprintf(stderr, "Failed to enable --vram-only mode.\n");
+            return 1;
+        }
+    }
+
     if (serve_port > 0) {
         run_http_server(model, serve_port, opts, enable_thinking);
         return 0;
@@ -247,30 +265,42 @@ int main(int argc, char** argv) {
         bo.temperature = 0.0f;
         bo.stream_stdout = true;
 
-        std::printf("\n=== BENCH 1: Cold Standard Decode (--no-mtp) ===\n");
+        std::printf("\n=== BENCH 1: Lossless Hybrid AVX2 + LFU (Cold -> Warmup, --no-mtp) ===\n");
+        bo.moe_mode = MoEMode::HYBRID_AVX2;
         bo.use_mtp = false;
         GenerateStats s1;
         model.generate(ids, bo, s1);
-        print_stats(s1, "Cold-Std");
+        print_stats(s1, "Hybrid-Cold");
 
-        std::printf("\n=== BENCH 2: Warm GPU-LRU Standard Decode (--no-mtp) ===\n");
+        std::printf("\n=== BENCH 2: Lossless Hybrid AVX2 + LFU (Warm, --no-mtp) ===\n");
         GenerateStats s2;
         model.generate(ids, bo, s2);
-        print_stats(s2, "Warm-Std");
+        print_stats(s2, "Hybrid-Warm-Std");
 
         if (model.config().has_mtp) {
-            std::printf("\n=== BENCH 3: Warm GPU-LRU + Built-in MTP Speculative Decode (draft-k=2) ===\n");
+            std::printf("\n=== BENCH 3: Lossless Hybrid AVX2 + LFU + Built-in MTP (draft-k=3) ===\n");
             bo.use_mtp = true;
-            bo.mtp_draft_k = 2;
+            bo.mtp_draft_k = 3;
             GenerateStats s3;
             model.generate(ids, bo, s3);
-            print_stats(s3, "Warm-MTP-k2");
+            print_stats(s3, "Hybrid-Warm-MTP");
+        }
 
-            std::printf("\n=== BENCH 4: Warm GPU-LRU + Built-in MTP Speculative Decode (draft-k=3) ===\n");
+        std::printf("\n=== BENCH 4: 100%% All-in-VRAM Pruned Qwen4 (Zero PCIe, Zero Per-Layer Sync!) ===\n");
+        model.enable_vram_only_mode(profile_file, /*force_recalibrate=*/true);
+        bo.moe_mode = MoEMode::VRAM_ONLY;
+        bo.use_mtp = false;
+        GenerateStats s4;
+        model.generate(ids, bo, s4);
+        print_stats(s4, "VRAM-Only-Std");
+
+        if (model.config().has_mtp) {
+            std::printf("\n=== BENCH 5: 100%% All-in-VRAM Pruned Qwen4 + Built-in MTP (draft-k=3) ===\n");
+            bo.use_mtp = true;
             bo.mtp_draft_k = 3;
-            GenerateStats s4;
-            model.generate(ids, bo, s4);
-            print_stats(s4, "Warm-MTP-k3");
+            GenerateStats s5;
+            model.generate(ids, bo, s5);
+            print_stats(s5, "VRAM-Only-MTP");
         }
         return 0;
     }

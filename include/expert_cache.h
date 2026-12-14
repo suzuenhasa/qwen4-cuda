@@ -25,8 +25,9 @@ struct LayerExpertSource {
 struct ExpertCacheStats {
     uint64_t total_lookups = 0;
     uint64_t gpu_hits = 0;
-    uint64_t gpu_misses = 0;        // task-level misses
-    uint64_t unique_pcie_fetches = 0; // deduplicated expert transfers
+    uint64_t gpu_misses = 0;          // task-level misses
+    uint64_t cpu_avx2_evals = 0;      // unique experts computed in-place on CPU AVX2!
+    uint64_t unique_pcie_fetches = 0; // deduplicated expert PCIe transfers
     uint64_t ram_hits = 0;
     uint64_t disk_reads = 0;
     uint64_t pcie_bytes = 0;
@@ -73,28 +74,73 @@ public:
         int gpu_slot;
     };
 
+    struct CpuExpertGroup {
+        int     exp;
+        int32_t n_toks;
+        int32_t tok_idx[8];
+        float   weight[8];
+        int     promote_gpu_slot; // >= 0 if LFU-promoted to GPU asynchronously!
+    };
+
     struct ResolvedBatch {
         std::vector<ExpertGroupTask> hit_groups;
-        std::vector<ExpertGroupTask> miss_groups;
-        std::vector<PendingFetch>    fetches;
+        std::vector<ExpertGroupTask> miss_groups;   // used in streaming PCIe mode
+        std::vector<PendingFetch>    fetches;       // used in streaming PCIe mode
+        std::vector<CpuExpertGroup>  cpu_groups;    // used in Hybrid AVX2 CPU-miss mode!
         int layer = 0;
     };
 
-    // Phase 1 (< 2 us CPU): identify GPU hits and allocate LRU slots for unique misses,
-    // grouping tokens that share the same expert so weights are read ONCE from GDDR6!
+    // Streaming PCIe mode (Plan -> Prefetch -> GPU Miss Compute)
     void plan_batch(
         int layer,
-        const int32_t* h_topk_ids,     // [M * K]
-        const float*   h_topk_weights, // [M * K]
+        const int32_t* h_topk_ids,
+        const float*   h_topk_weights,
         int M, int K,
         ResolvedBatch& out);
 
-    // Phase 2 (overlapped with GPU compute!): copy unique misses from Tier-2 RAM / mmap
-    // into pinned staging buffer and fire async H2D PCIe 3.0 DMA on copy_stream!
     void execute_prefetch(
         const ResolvedBatch& batch,
         cudaStream_t copy_stream,
         cudaEvent_t  dma_done_event);
+
+    // Hybrid Lossless Mode: GPU computes Shared + Hit Experts while Ryzen 2700X AVX2
+    // computes ALL missed experts directly in RAM (sending only 8 KB/tok over PCIe!)
+    // and LFU-promotes truly hot experts asynchronously on copy_stream!
+    void plan_batch_hybrid(
+        int layer,
+        const int32_t* h_topk_ids,
+        const float*   h_topk_weights,
+        int M, int K,
+        uint32_t lfu_promote_thresh,
+        ResolvedBatch& out);
+
+    void execute_cpu_misses_avx2(
+        const ResolvedBatch& batch,
+        const block_q8_1* h_x_q8,   // [M, K/32]
+        int K_dim, int inter_dim, int D_dim,
+        float* h_cpu_out,           // [M, D_dim] zeroed & filled!
+        cudaStream_t copy_stream);  // optional background LFU promotion
+
+    // All-in-VRAM Pruned Mode: pin top-K experts/layer permanently in GDDR6
+    // and upload GPU mask + slot table for ZERO-SYNC 100% GPU execution!
+    bool pin_top_experts_to_vram(const std::vector<uint32_t>* custom_freq = nullptr);
+    bool is_vram_only() const { return vram_only_mode_; }
+    const uint8_t* d_vram_mask(int layer) const {
+        return d_vram_mask_ ? (d_vram_mask_ + (size_t)layer * n_experts_) : nullptr;
+    }
+    const int32_t* d_vram_slot_table(int layer) const {
+        return d_vram_slot_table_ ? (d_vram_slot_table_ + (size_t)layer * n_experts_) : nullptr;
+    }
+    const uint8_t* d_pool_base() const { return d_pool_; }
+    size_t off_up() const { return off_up_; }
+    size_t off_down() const { return off_down_; }
+    const LayerExpertSource& layer_src(int layer) const { return srcs_[layer]; }
+
+    // Frequency profile persistence (for English/Code calibration!)
+    const std::vector<uint32_t>& frequencies() const { return freq_; }
+    void reset_frequencies() { std::fill(freq_.begin(), freq_.end(), 0u); }
+    bool save_freq_profile(const std::string& path) const;
+    bool load_freq_profile(const std::string& path);
 
 private:
     const GGUFFile* gguf_ = nullptr;
@@ -141,6 +187,7 @@ private:
     static constexpr int MAX_STAGE_SLOTS = 64;
     uint8_t* h_stage_ = nullptr;
     int stage_ring_cursor_ = 0;
+    int stage_in_flight_ = 0; // tracks async copy_stream uses since last sync!
 
     // Persistent 8-thread pool for parallel RAM->pinned staging & parallel 9P preads
     std::vector<std::thread> workers_;
@@ -155,7 +202,15 @@ private:
     bool                     pool_stop_ = false;
     std::mutex               ram_lru_mtx_;
 
+    // LFU frequency counters + All-in-VRAM pinned tables
+    std::vector<uint32_t> freq_;            // [n_layers * n_experts]
+    bool     vram_only_mode_    = false;
+    uint8_t* d_vram_mask_       = nullptr;  // [n_layers * n_experts]
+    int32_t* d_vram_slot_table_ = nullptr;  // [n_layers * n_experts]
+
     ExpertCacheStats stats_;
+
+    const uint8_t* get_or_load_ram_expert(int layer, int exp, uint8_t* fallback_buf);
 
     void start_workers(int n_threads);
     void stop_workers();

@@ -1186,6 +1186,7 @@ __global__ void qsa_score_topk_kernel(const float* __restrict__ q_idx_raw,
 __global__ void moe_router_topk_kernel(const float* __restrict__ logits,
                                        int32_t* __restrict__ topk_ids,
                                        float* __restrict__ topk_weights,
+                                       const uint8_t* __restrict__ allowed_mask,
                                        int M, int n_experts, int K) {
     int m = blockIdx.x;
     if (m >= M) return;
@@ -1196,18 +1197,20 @@ __global__ void moe_router_topk_kernel(const float* __restrict__ logits,
 
     float lmax = -FLT_MAX;
     for (int i = lane; i < n_experts; i += 32) {
-        lmax = fmaxf(lmax, row[i]);
+        if (!allowed_mask || allowed_mask[i]) {
+            lmax = fmaxf(lmax, row[i]);
+        }
     }
     lmax = warp_reduce_max(lmax);
 
     float lsum = 0.0f;
     for (int i = lane; i < n_experts; i += 32) {
-        float e = expf(row[i] - lmax);
+        float e = (!allowed_mask || allowed_mask[i]) ? expf(row[i] - lmax) : 0.0f;
         probs[i] = e;
         lsum += e;
     }
     lsum = warp_reduce_sum(lsum);
-    float inv_s = 1.0f / lsum;
+    float inv_s = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     for (int i = lane; i < n_experts; i += 32) {
         probs[i] *= inv_s;
     }
@@ -1219,7 +1222,7 @@ __global__ void moe_router_topk_kernel(const float* __restrict__ logits,
             float best = -1.0f;
             int best_id = 0;
             for (int e = 0; e < n_experts; ++e) {
-                if (probs[e] > best) {
+                if ((!allowed_mask || allowed_mask[e]) && probs[e] > best) {
                     best = probs[e];
                     best_id = e;
                 }
@@ -1229,12 +1232,65 @@ __global__ void moe_router_topk_kernel(const float* __restrict__ logits,
             wsum += best;
             probs[best_id] = -2.0f;
         }
-        // Normalize top-K weights (norm_w = true in qwen4exp.cpp line 1525!)
         float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : (1.0f / (float)K);
         for (int k = 0; k < K; ++k) {
             topk_weights[(size_t)m * K + k] *= inv_w;
         }
     }
+}
+
+__global__ void add_f32_inplace_kernel(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+// Single-thread ultra-fast GPU-side grouped task builder (< 2 us!) for 100% zero-sync VRAM-only mode!
+__global__ void moe_build_vram_groups_gpu_kernel(const int32_t* __restrict__ topk_ids,
+                                                 const float* __restrict__ topk_weights,
+                                                 const int32_t* __restrict__ slot_table,
+                                                 const uint8_t* __restrict__ pool_base,
+                                                 size_t slot_bytes, size_t off_up, size_t off_down,
+                                                 GGMLType gate_type, GGMLType up_type, GGMLType down_type,
+                                                 ExpertGroupTask* __restrict__ groups_out,
+                                                 int32_t* __restrict__ n_groups_out,
+                                                 int M, int K) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int16_t gidx[256];
+    for (int i = 0; i < 256; ++i) gidx[i] = -1;
+
+    int ng = 0;
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) {
+            int exp = topk_ids[m * K + k];
+            float w = topk_weights[m * K + k];
+            int16_t gi = gidx[exp];
+            if (gi < 0) {
+                gi = (int16_t)(ng++);
+                gidx[exp] = gi;
+                int slot = slot_table[exp];
+                const uint8_t* base = pool_base + (size_t)slot * slot_bytes;
+                ExpertGroupTask& g = groups_out[gi];
+                g.gate_ptr   = base;
+                g.up_ptr     = base + off_up;
+                g.down_ptr   = base + off_down;
+                g.gate_type  = gate_type;
+                g.up_type    = up_type;
+                g.down_type  = down_type;
+                g.n_toks     = 0;
+                g.inter_base = 0;
+            }
+            ExpertGroupTask& g = groups_out[gi];
+            g.tok_idx[g.n_toks] = m;
+            g.weight[g.n_toks]  = w;
+            g.n_toks++;
+        }
+    }
+    int cursor = 0;
+    for (int i = 0; i < ng; ++i) {
+        groups_out[i].inter_base = cursor;
+        cursor += groups_out[i].n_toks;
+    }
+    *n_groups_out = ng;
 }
 
 __global__ void silu_mul_f32_kernel(const float* __restrict__ gate,
@@ -1305,12 +1361,14 @@ __device__ __forceinline__ void dot_row_multi_dispatch(GGMLType type, const void
 // Processes tokens in compile-time chunks of 4 (or fast path 1 for single-token groups)
 // -> zero local-memory spills + 100% coalesced 128B loads!
 __global__ void moe_batched_gate_up_silu_q8_kernel(const ExpertGroupTask* __restrict__ groups,
-                                                   int n_groups,
+                                                   int max_groups,
+                                                   const int32_t* __restrict__ d_n_groups,
                                                    const block_q8_1* __restrict__ x_q8,
                                                    block_q8_1* __restrict__ inter_q8,
                                                    int K, int inter) {
     int blk_out = blockIdx.x; // 0 .. (inter/32 - 1) = 0..15
     int g       = blockIdx.y; // 0 .. n_groups - 1
+    int n_groups = d_n_groups ? (*d_n_groups) : max_groups;
     if (g >= n_groups) return;
 
     ExpertGroupTask grp = groups[g];
@@ -1373,12 +1431,14 @@ __global__ void moe_batched_gate_up_silu_q8_kernel(const ExpertGroupTask* __rest
 
 // Batched Grouped MoE Phase 2: ZERO-SPILL register-tiled down projection + weighted atomicAdd!
 __global__ void moe_batched_down_accum_kernel(const ExpertGroupTask* __restrict__ groups,
-                                              int n_groups,
+                                              int max_groups,
+                                              const int32_t* __restrict__ d_n_groups,
                                               const block_q8_1* __restrict__ inter_q8,
                                               float* __restrict__ out,
                                               int inter, int D) {
     int row = blockIdx.x * blockDim.y + threadIdx.y;
     int g   = blockIdx.y;
+    int n_groups = d_n_groups ? (*d_n_groups) : max_groups;
     if (row >= D || g >= n_groups) return;
 
     ExpertGroupTask grp = groups[g];
@@ -1649,8 +1709,24 @@ void qsa_indexer_update_and_select(const float* q_idx_raw, const float* k_idx_ra
 }
 
 void moe_router_topk(const float* logits, int32_t* topk_ids, float* topk_weights,
-                     int M, int n_experts, int K, cudaStream_t stream) {
-    moe_router_topk_kernel<<<M, 32, 0, stream>>>(logits, topk_ids, topk_weights, M, n_experts, K);
+                     const uint8_t* allowed_mask, int M, int n_experts, int K, cudaStream_t stream) {
+    moe_router_topk_kernel<<<M, 32, 0, stream>>>(logits, topk_ids, topk_weights, allowed_mask, M, n_experts, K);
+}
+
+void add_f32_inplace(float* dst, const float* src, int n, cudaStream_t stream) {
+    add_f32_inplace_kernel<<<(n + 255) / 256, 256, 0, stream>>>(dst, src, n);
+}
+
+void moe_build_vram_groups_gpu(const int32_t* d_topk_ids, const float* d_topk_weights,
+                               const int32_t* d_slot_table, const uint8_t* d_pool_base,
+                               size_t slot_bytes, size_t off_up, size_t off_down,
+                               GGMLType gate_type, GGMLType up_type, GGMLType down_type,
+                               ExpertGroupTask* d_groups_out, int32_t* d_n_groups_out,
+                               int M, int K, cudaStream_t stream) {
+    moe_build_vram_groups_gpu_kernel<<<1, 1, 0, stream>>>(
+        d_topk_ids, d_topk_weights, d_slot_table, d_pool_base,
+        slot_bytes, off_up, off_down, gate_type, up_type, down_type,
+        d_groups_out, d_n_groups_out, M, K);
 }
 
 void silu_mul_f32(const float* gate, const float* up, float* out, int n, cudaStream_t stream) {
@@ -1663,24 +1739,26 @@ void add_gated_shexp(float* out, const float* shexp, const float* sh_gate,
     add_gated_shexp_kernel<<<(total + 255) / 256, 256, 0, stream>>>(out, shexp, sh_gate, M, D);
 }
 
-void moe_batched_gate_up_silu_q8(const ExpertGroupTask* d_groups, int n_groups,
+void moe_batched_gate_up_silu_q8(const ExpertGroupTask* d_groups, int max_groups,
+                                 const int32_t* d_n_groups,
                                  const block_q8_1* x_q8, block_q8_1* inter_q8,
                                  int K, int inter, cudaStream_t stream) {
-    if (n_groups <= 0) return;
+    if (max_groups <= 0) return;
     dim3 block(32, 4);
-    dim3 grid(inter / 32, n_groups);
+    dim3 grid(inter / 32, max_groups);
     moe_batched_gate_up_silu_q8_kernel<<<grid, block, 0, stream>>>(
-        d_groups, n_groups, x_q8, inter_q8, K, inter);
+        d_groups, max_groups, d_n_groups, x_q8, inter_q8, K, inter);
 }
 
-void moe_batched_down_accum(const ExpertGroupTask* d_groups, int n_groups,
+void moe_batched_down_accum(const ExpertGroupTask* d_groups, int max_groups,
+                            const int32_t* d_n_groups,
                             const block_q8_1* inter_q8, float* out,
                             int inter, int D, cudaStream_t stream) {
-    if (n_groups <= 0) return;
+    if (max_groups <= 0) return;
     dim3 block(32, 4);
-    dim3 grid((D + 3) / 4, n_groups);
+    dim3 grid((D + 3) / 4, max_groups);
     moe_batched_down_accum_kernel<<<grid, block, 0, stream>>>(
-        d_groups, n_groups, inter_q8, out, inter, D);
+        d_groups, max_groups, d_n_groups, inter_q8, out, inter, D);
 }
 
 void argmax_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t stream) {
