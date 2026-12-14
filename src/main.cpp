@@ -28,7 +28,9 @@ static void print_usage(const char* prog) {
         "  --temp <T>             Sampling temperature (default: 0.0 greedy)\n"
         "  --mtp                  Enable built-in MTP speculative decoding (default: ON for greedy)\n"
         "  --no-mtp               Disable MTP speculative decoding\n"
-        "  --draft-k <1..3>       MTP draft tokens per step (default: 2)\n"
+        "  --dflash <path>        Path to Qwen4-35B-A3B-DFlash2 GGUF (parallel 8-tok lossless drafter!)\n"
+        "  --dflash-conf <0..1>   Adaptive cumulative confidence cutoff for DFlash2 (default: 0.35, 0=fixed K)\n"
+        "  --draft-k <1..7>       Draft tokens per step (default: 2 for MTP, 7 for DFlash2)\n"
         "  --no-engram            Disable Engram n-gram lookup (for A/B testing)\n"
         "  --streaming            Streaming PCIe mode: 4-tier GPU/Pinned/RAM LRU + async PCIe DMA (default)\n"
         "  --hybrid               Lossless Hybrid mode: Ryzen AVX2 CPU-miss compute (17x less PCIe) + LFU GPU cache\n"
@@ -66,7 +68,7 @@ static void print_stats(const GenerateStats& st, const char* label) {
     if (st.mtp_steps > 0) {
         double mean_acc = 1.0 + (double)st.mtp_accepted / (double)st.mtp_steps;
         double acc_pct  = st.mtp_drafted > 0 ? (100.0 * st.mtp_accepted / st.mtp_drafted) : 0.0;
-        std::printf("[%s] Built-in MTP: %d steps | %d/%d drafts accepted (%.1f%%) | mean %.2f tok/step\n",
+        std::printf("[%s] Speculative: %d steps | %d/%d drafts accepted (%.1f%%) | mean %.2f tok/step\n",
                     label, st.mtp_steps, st.mtp_accepted, st.mtp_drafted, acc_pct, mean_acc);
     }
     if (st.profile.n_calls > 0) {
@@ -185,7 +187,9 @@ static void run_http_server(Qwen4Model& model, int port, const GenerateOptions& 
 int main(int argc, char** argv) {
     std::string model_path;
     std::string engram_path;
+    std::string dflash_path;
     std::string profile_file;
+    bool draft_k_set = false;
     std::string prompt;
     bool raw_prompt = false;
     bool enable_thinking = false;
@@ -217,7 +221,9 @@ int main(int argc, char** argv) {
         else if (a == "--temp") opts.temperature = (float)std::atof(need_arg("--temp").c_str());
         else if (a == "--mtp") opts.use_mtp = true;
         else if (a == "--no-mtp") opts.use_mtp = false;
-        else if (a == "--draft-k") opts.mtp_draft_k = std::atoi(need_arg("--draft-k").c_str());
+        else if (a == "--dflash") { dflash_path = need_arg("--dflash"); opts.use_dflash = true; }
+        else if (a == "--dflash-conf") opts.dflash_min_conf = (float)std::atof(need_arg("--dflash-conf").c_str());
+        else if (a == "--draft-k") { opts.mtp_draft_k = std::atoi(need_arg("--draft-k").c_str()); draft_k_set = true; }
         else if (a == "--no-engram") opts.use_engram = false;
         else if (a == "--vram-cache-mb") vram_cache_mb = (size_t)std::atoll(need_arg("--vram-cache-mb").c_str());
         else if (a == "--ram-cache-mb") ram_cache_mb = (size_t)std::atoll(need_arg("--ram-cache-mb").c_str());
@@ -237,9 +243,12 @@ int main(int argc, char** argv) {
     if (engram_path.empty() && opts.use_engram) {
         engram_path = auto_find_engram(model_path);
     }
+    if (!dflash_path.empty() && !draft_k_set) {
+        opts.mtp_draft_k = 7; // DFlash2 full 8-token block (1 anchor + 7 parallel proposals!)
+    }
 
     Qwen4Model model;
-    if (!model.load(model_path, engram_path, max_ctx, vram_cache_mb, ram_cache_mb, /*load_mtp=*/true)) {
+    if (!model.load(model_path, engram_path, max_ctx, vram_cache_mb, ram_cache_mb, /*load_mtp=*/dflash_path.empty(), dflash_path)) {
         std::fprintf(stderr, "Failed to load Qwen4 model.\n");
         return 1;
     }
@@ -263,8 +272,55 @@ int main(int argc, char** argv) {
         auto ids = model.tokenizer().encode(bp, true);
         GenerateOptions bo = opts;
         bo.temperature = 0.0f;
-        bo.stream_stdout = true;
+        bo.stream_stdout = false;
 
+        if (model.has_dflash()) {
+            std::printf("\n=== DFLASH2 BENCH 1: Warmup (--streaming --dflash --draft-k 7) ===\n");
+            bo.moe_mode = MoEMode::STREAMING_PCIE;
+            bo.use_dflash = true;
+            bo.use_mtp = false;
+            bo.mtp_draft_k = 7;
+            GenerateStats sw;
+            auto tok_warm = model.generate(ids, bo, sw);
+            print_stats(sw, "DFlash2-Cold");
+
+            std::printf("\n=== DFLASH2 BENCH 2: Standard Non-Speculative Reference (Warm) ===\n");
+            bo.use_dflash = false;
+            GenerateStats s_ref;
+            auto tok_ref = model.generate(ids, bo, s_ref);
+            print_stats(s_ref, "Streaming-Warm-Std");
+
+            int exact_match = 0;
+            size_t n_cmp = std::min(tok_ref.size(), tok_warm.size());
+            for (size_t i = 0; i < n_cmp; ++i) if (tok_ref[i] == tok_warm[i]) exact_match++;
+            std::printf("[PARITY] Standard vs DFlash2 greedy token match: %d / %zu (%s)\n",
+                        exact_match, n_cmp, (exact_match == (int)n_cmp && tok_ref.size() == tok_warm.size()) ? "100% BIT-EXACT!" : "DIFF!");
+
+            for (float cf : {0.25f, 0.35f, 0.50f, 0.0f}) {
+                std::printf("\n=== DFLASH2 BENCH: Warm --streaming --dflash --draft-k 7 --dflash-conf %.2f ===\n", cf);
+                bo.moe_mode = MoEMode::STREAMING_PCIE;
+                bo.use_dflash = true;
+                bo.mtp_draft_k = 7;
+                bo.dflash_min_conf = cf;
+                GenerateStats sd;
+                auto tok_d = model.generate(ids, bo, sd);
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "DFlash2-Stream-C%.2f", cf);
+                print_stats(sd, lbl);
+            }
+
+            std::printf("\n=== DFLASH2 BENCH: Warm --hybrid --dflash --draft-k 7 --dflash-conf 0.35 ===\n");
+            bo.moe_mode = MoEMode::HYBRID_AVX2;
+            bo.use_dflash = true;
+            bo.mtp_draft_k = 7;
+            bo.dflash_min_conf = 0.35f;
+            GenerateStats sh;
+            model.generate(ids, bo, sh);
+            print_stats(sh, "DFlash2-Hybrid-C0.35");
+            return 0;
+        }
+
+        bo.stream_stdout = true;
         std::printf("\n=== BENCH 1: Lossless Hybrid AVX2 + LFU (Cold -> Warmup, --no-mtp) ===\n");
         bo.moe_mode = MoEMode::HYBRID_AVX2;
         bo.use_mtp = false;

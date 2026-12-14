@@ -152,9 +152,11 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
                       int max_ctx,
                       size_t vram_cache_mb,
                       size_t ram_cache_mb,
-                      bool load_mtp) {
+                      bool load_mtp,
+                      const std::string& dflash_gguf_path) {
     double t0 = now_ms();
     max_ctx_ = max_ctx;
+    if (!dflash_gguf_path.empty()) load_mtp = false; // DFlash2 replaces built-in MTP Layer 40 (saves 178 MiB VRAM!)
 
     // Auto-detect WSL2 9P (/mnt/*) vs native Linux ext4:
     // On native ext4, Shard 2 Engram uses ultra-fast mmap (MADV_RANDOM, < 0.05 ms lookups!);
@@ -404,7 +406,15 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     alloc_gpu(d_gdn_conv_state_, (size_t)n_recr_layers_ * 3 * 8192);
     alloc_gpu(d_ple_conv_state_, (size_t)9 * 8192);
 
-    if (cfg_.has_mtp) {
+    if (!dflash_gguf_path.empty()) {
+        dflash_ = std::make_unique<DFlash2Drafter>();
+        if (!dflash_->load(dflash_gguf_path, h_tok_embd_, *ti_tok_embd_, cfg_.vocab_size)) {
+            dflash_.reset();
+            return false;
+        }
+    }
+
+    if (cfg_.has_mtp || dflash_) {
         alloc_gpu(d_gdn_state_snap_,      (size_t)n_recr_layers_ * 32 * 128 * 128);
         alloc_gpu(d_gdn_conv_state_snap_, (size_t)n_recr_layers_ * 3 * 8192);
         alloc_gpu(d_ple_conv_state_snap_, (size_t)9 * 8192);
@@ -415,6 +425,9 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
         alloc_gpu(d_trace_g_,             (size_t)n_recr_layers_ * MAX_BATCH * 32);
         alloc_gpu(d_trace_b_,             (size_t)n_recr_layers_ * MAX_BATCH * 32);
         alloc_gpu(d_trace_ple_normed_,    (size_t)MAX_BATCH * 8192);
+    }
+    if (dflash_) {
+        alloc_gpu(d_dflash_feats_, (size_t)MAX_BATCH * dflash_->n_taps() * cfg_.hidden_size);
     }
 
     alloc_gpu(d_k_cache_i8_, (size_t)n_full_layers_ * max_ctx_ * cfg_.n_kv_heads * cfg_.head_dim);
@@ -538,6 +551,7 @@ void Qwen4Model::reset_state() {
     CUDA_CHECK(cudaMemset(d_gdn_conv_state_, 0, (size_t)n_recr_layers_ * 3 * 8192 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_ple_conv_state_, 0, (size_t)9 * 8192 * sizeof(float)));
     tok_history_.clear();
+    if (dflash_) dflash_->reset();
 }
 
 void Qwen4Model::lookup_token_embeddings(const std::vector<int32_t>& tokens, float* h_dst) {
@@ -995,6 +1009,12 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
         run_hc_mix(d_res_hc_, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_down,
                    L.hc_attn_inject, L.hc_attn_up, d_cur_, d_inject_, M);
 
+        // Capture hc_mixed target features at DFlash2 tap layers (e.g., layers 20, 24, 28, 32, 36)
+        if (dflash_ && d_dflash_feats_) {
+            int tap = dflash_->target_tap_index(il);
+            if (tap >= 0) dflash_->capture_feature(d_cur_, d_dflash_feats_, M, tap, compute_stream_);
+        }
+
         if (L.is_recurrent) {
             run_layer_delta_net(il, d_cur_, d_block_out_, M, save_replay_trace);
         } else {
@@ -1180,7 +1200,8 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
     };
 
     // 1. PREFILL (chunked by MAX_BATCH = 8 for high weight reuse!)
-    bool do_mtp = (opts.use_mtp && cfg_.has_mtp && opts.temperature <= 1e-5f && opts.mtp_draft_k >= 1);
+    bool do_dflash = (opts.use_dflash && dflash_ != nullptr && opts.temperature <= 1e-5f);
+    bool do_mtp    = (!do_dflash && opts.use_mtp && cfg_.has_mtp && opts.temperature <= 1e-5f && opts.mtp_draft_k >= 1);
     double t_pf0 = now_ms();
     int pos = 0;
     int n_prompt = (int)prompt_tokens.size();
@@ -1191,6 +1212,10 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
         forward_trunk(sub, pos, /*only_last_logits=*/true, /*save_replay_trace=*/false,
                       is_last ? d_logits_ : nullptr,
                       (do_mtp || is_last) ? d_h_nextn_ : nullptr);
+        // Inject captured hc_mixed target features into DFlash2 sliding-window KV cache!
+        if (do_dflash) {
+            dflash_->inject(d_dflash_feats_, pos, chunk, compute_stream_);
+        }
         // Prime MTP layer 40 KV cache on prompt pairs (tok[p+1], h_trunk[p]) at position p!
         if (do_mtp && pos + chunk > 1) {
             int p_end = std::min(pos + chunk, n_prompt - 1);
@@ -1240,16 +1265,74 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
         return generated;
     }
 
-    int draft_k = std::min(3, std::max(1, opts.mtp_draft_k));
+    int draft_k = do_dflash
+        ? std::min(dflash_->config().block_size - 1, std::max(1, opts.mtp_draft_k))
+        : std::min(3, std::max(1, opts.mtp_draft_k));
 
     while ((int)generated.size() < opts.max_tokens && pos + draft_k + 2 < max_ctx_) {
-        if (!do_mtp) {
+        if (!do_mtp && !do_dflash) {
             std::vector<int32_t> one = {next_tok};
             forward_trunk(one, pos, /*only_last_logits=*/true, /*save_replay_trace=*/false,
                           d_logits_, nullptr);
             pos += 1;
             next_tok = sample_from_gpu(0);
             if (!emit_tok(next_tok)) break;
+        } else if (do_dflash) {
+            // --- DFLASH2 PARALLEL BLOCK-DIFFUSION SPECULATIVE DECODING (100% LOSSLESS) ---
+            std::vector<int32_t> drafted;
+            dflash_->propose(next_tok, pos, draft_k, opts.dflash_min_conf,
+                             output_w_, h_tok_embd_, *ti_tok_embd_,
+                             d_logits_, drafted, compute_stream_);
+
+            int cur_k = (int)drafted.size();
+            std::vector<int32_t> verify_toks;
+            verify_toks.reserve(cur_k + 1);
+            verify_toks.push_back(next_tok);
+            for (int32_t dt : drafted) verify_toks.push_back(dt);
+
+            snapshot_recurrent_states();
+
+            // Verify ALL (cur_k + 1) tokens in ONE parallel trunk pass!
+            forward_trunk(verify_toks, pos, /*only_last_logits=*/false, /*save_replay_trace=*/true,
+                          d_logits_, nullptr);
+
+            int M_v = (int)verify_toks.size();
+            q4k::argmax_f32(d_logits_, d_argmax_, M_v, cfg_.vocab_size, compute_stream_);
+            CUDA_CHECK(cudaMemcpyAsync(h_argmax_, d_argmax_, (size_t)M_v * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, compute_stream_));
+            CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+
+            int n_accept = 0;
+            for (int d = 0; d < cur_k; ++d) {
+                if (h_argmax_[d] == verify_toks[d + 1]) n_accept++;
+                else break;
+            }
+            stats.mtp_steps++;
+            stats.mtp_drafted  += cur_k;
+            stats.mtp_accepted += n_accept;
+
+            int32_t bonus_tok = h_argmax_[n_accept];
+
+            bool stopped = false;
+            for (int d = 0; d < n_accept; ++d) {
+                if ((int)generated.size() >= opts.max_tokens) { stopped = true; break; }
+                if (!emit_tok(verify_toks[d + 1])) { stopped = true; break; }
+            }
+            if (!stopped && (int)generated.size() < opts.max_tokens) {
+                if (!emit_tok(bonus_tok)) stopped = true;
+            }
+            if (stopped) break;
+
+            int committed = n_accept + 1;
+            if (committed < M_v) {
+                restore_and_replay_recurrent_states(committed);
+                tok_history_.resize(pos + committed);
+            }
+            // Commit ONLY the accepted tokens' target hc_mixed features into DFlash2's KV cache!
+            dflash_->inject(d_dflash_feats_, pos, committed, compute_stream_);
+
+            pos += committed;
+            next_tok = bonus_tok;
         } else {
             // --- BUILT-IN MTP SPECULATIVE DECODING ---
             // MTP takes (tok[p+1], h[p]) at RoPE position p = (pos - 1) + d to predict tok[p+2]!

@@ -20,9 +20,11 @@ Model: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`: `20.52 GB` trunk+MTP + `11.52 
 |---|---|---:|---:|---:|---:|---:|
 | Dense 27B/31B Q4 (PCIe ceiling) | Full | ~4–6 | ~1.0–2.0 | N/A | ~1,500 GiB | — |
 | `qwen4-cuda` v1 Cold (`/mnt/c` 9P) | Lossless 256-exp | 0.5 | 0.52 | 62.9% | 17.08 GiB | — |
-| **`--hybrid` (AVX2 CPU-Miss + LFU)** | **Lossless 256-exp** | **10.6** | **6.68** | **76.6%** | **0.87 GiB (-94%!)** | **2.57 tok/step** |
+| **`--hybrid` (AVX2 CPU-Miss + LFU)** | **Lossless 256-exp** | **10.6** | **6.68** | **76.6%** | **0.87 GiB (-94%!)** | — |
+| **`--hybrid --dflash` (Adaptive C=0.35)** | **Lossless 256-exp** | **10.2** | **9.41** | **67.3%** | **2.09 GiB (-88%!)** | **3.78 tok/step (72.1%)** |
 | **`--streaming` (4-Tier LRU + DMA, default)** | **Lossless 256-exp** | **17.3** | **8.64** | **75.2%** | **14.29 GiB** | — |
 | **`--streaming --mtp --draft-k 3`** | **Lossless 256-exp** | **20.1** | **10.05** | **75.7% (77.7% peak)** | **16.50 GiB** | **2.88–3.20 tok/step** |
+| **`--streaming --dflash` (Adaptive C=0.35)** | **Lossless 256-exp** | **21.6** | **15.69** | **74.5%** | **16.97 GiB** | **2.91 tok/step (61.8%)** |
 | `--vram-only` *(Zero-Sync 57/256 pruned)* | Degraded* | 70.6 | 27.62 | 100% (GPU-only) | **0.00 GiB** | — |
 | `--vram-only --mtp --draft-k 3` *(Zero-Sync)* | Degraded* | **84.0** | **36.13** | 100% (GPU-only) | **0.00 GiB** | **3.00 tok/step** |
 
@@ -48,8 +50,11 @@ Model: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`: `20.52 GB` trunk+MTP + `11.52 
 3. **Zero-Spill 32-Lane Cooperative Turing `__dp4a` Kernels & 8-Warp INT8 GQA FlashDecoding:**
    * 100% lane occupancy at `K=512..8192` with 128-byte coalesced GDDR6 loads, compile-time unrolled multi-token weight reuse, and 8-warp Shared-KV INT8 GQA (`46.9 dB` SNR, 8K ctx in `3.70 GiB` backbone+state VRAM).
    * *(Caught & fixed a real `nvcc`/`ptxas` `#pragma pack(1)` 16-bit store codegen bug via `cuobjdump -sass`.)*
-4. **Built-in Layer-40 MTP Speculative Decoding with `< 0.3 ms` Exact State Rollback:**
-   * Primes MTP KV during prefill, drafts 2–3 tokens/step (`2.88–3.20` mean accepted tokens/step), and replays rejected DeltaNet + PLE conv states from a 6 MB GPU trace without recomputing MoE.
+4. **DFlash2 Parallel Block-Diffusion Speculative Decoding (`--dflash`, 100% Lossless, `15.69 tok/s`!):**
+   * Implements the 5-layer causal sliding-window `DFlash2DraftModel` (`Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`) in custom CUDA (`src/dflash2.cu`): captures target `hc_mixed` features at layers `[20, 24, 28, 32, 36]`, runs 2-tap grouped dynamic convolutions, shares the target's `output.weight` LM head via `TILE_M=8` single-read kernels, extracts exact GPU Top-16 candidates, and keeps the `68.2 MiB` selector codebooks in Host RAM (only **`161.9 MiB` VRAM total** — replacing `178 MiB` of built-in MTP Layer 40 for **-16 MiB net VRAM**!).
+   * **Adaptive Confidence-Gated MoE Truncation (`--dflash-conf 0.35`):** On PCIe-streamed MoE models, blindly verifying low-confidence tail proposals wastes `+10 GiB` of PCIe bandwidth fetching experts for rejected tokens (`8.44 tok/s` fixed `K=7`). Truncating dynamically on cumulative selector confidence leaps to **`15.69 tok/s` lossless** (`+56%` over built-in MTP, `30.2×` over v1!) and doubles Hybrid AVX2 (`4.60 → 9.41 tok/s`, `72.1%` acceptance)!
+5. **Built-in Layer-40 MTP Speculative Decoding with `< 0.3 ms` Exact State Rollback:**
+   * Primes MTP KV during prefill, drafts 2–3 tokens/step (`2.88–3.20` mean accepted tokens/step), and replays rejected DeltaNet + PLE conv states from a 6 MB GPU trace without recomputing MoE (shared by both MTP and DFlash2).
 
 ---
 
@@ -59,7 +64,12 @@ Model: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`: `20.52 GB` trunk+MTP + `11.52 
 make -j8 all
 make test
 
-# Fastest 100% lossless interactive chat (default --streaming + built-in MTP)
+# Fastest 100% lossless interactive chat (DFlash2 parallel drafter, 15.69 tok/s!)
+./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
+  --chat --streaming --dflash-conf 0.35 --max-ctx 8192
+
+# Built-in MTP lossless chat (no extra drafter file needed, 10.05 tok/s)
 ./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --chat --streaming --mtp --draft-k 3 --max-ctx 8192
 
@@ -80,4 +90,5 @@ make test
 ## License & Attribution
 
 * Licensed under the **Apache License 2.0** (see [LICENSE](file:///home/suzunik/qwen4-cuda/LICENSE)), aligned with upstream **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Apache-2.0).
-* GGUF quantization block specifications & `qwen4exp` graph architecture reference verified against [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT).
+* DFlash2 drafter architecture & GGUF format aligned with **[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** (Apache-2.0) and **[gufo-org/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF)** (Apache-2.0).
+* GGUF quantization block specifications & `qwen4exp` graph architecture reference verified against [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) and [sgl-project/sglang](https://github.com/sgl-project/sglang) (Apache-2.0).

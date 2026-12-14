@@ -3,9 +3,11 @@
 #include "tokenizer.h"
 #include "kernels.cuh"
 #include "expert_cache.h"
+#include "dflash2.h"
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <array>
 
@@ -139,7 +141,9 @@ struct GenerateOptions {
     float top_p = 0.95f;
     int   top_k = 20;
     bool  use_mtp = true;
-    int   mtp_draft_k = 2;    // number of draft tokens per step (1..3)
+    int   mtp_draft_k = 2;    // number of draft tokens per step (1..3 for MTP, 1..7 for DFlash2)
+    bool  use_dflash = false; // use DFlash2 parallel block-diffusion drafter when loaded
+    float dflash_min_conf = 0.35f; // adaptive MoE cutoff: stop drafting when cum_conf < thresh (0 = always full K)
     bool  use_engram = true;
     bool  stream_stdout = true;
     bool  profile = false;
@@ -181,7 +185,8 @@ public:
               int max_ctx = 4096,
               size_t vram_cache_mb = 0, // 0 = auto-size to fill RTX 2070 safely
               size_t ram_cache_mb  = 0, // 0 = auto-size to available RAM
-              bool   load_mtp      = true);
+              bool   load_mtp      = true,
+              const std::string& dflash_gguf_path = "");
 
     void reset_state();
 
@@ -209,6 +214,7 @@ public:
     const Qwen4Tokenizer& tokenizer() const { return tok_; }
     ExpertCache& expert_cache() { return expert_cache_; }
     ExpertCache& mtp_expert_cache() { return mtp_expert_cache_; }
+    bool has_dflash() const { return dflash_ != nullptr; }
     int max_ctx() const { return max_ctx_; }
 
     // Calibrate expert frequencies on built-in English+Code corpus (or load saved profile)
@@ -221,6 +227,8 @@ private:
     Qwen4Tokenizer tok_;
     ExpertCache    expert_cache_;     // Compact 1.625 MiB slots for all 40 trunk layers!
     ExpertCache    mtp_expert_cache_; // Dedicated mini-cache for layer 40 MTP (2.06 MiB Q5_K experts)
+    std::unique_ptr<DFlash2Drafter> dflash_;
+    float*         d_dflash_feats_ = nullptr; // [MAX_BATCH, n_taps * hidden_size]
 
     int max_ctx_ = 4096;
     static constexpr int MAX_BATCH = 8; // max tokens per forward chunk (prefill / MTP verify)

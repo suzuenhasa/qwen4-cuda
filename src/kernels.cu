@@ -1528,9 +1528,12 @@ void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1*
         if (M == 1) {
             dim3 grid((N + 3) / 4, 1);
             matmul_q8_kernel<T, 1><<<grid, block, 0, stream>>>(wp, x_q8, y, M, N, K);
-        } else {
-            dim3 grid((N + 3) / 4, (M + 3) / 4);
+        } else if (M <= 4) {
+            dim3 grid((N + 3) / 4, 1);
             matmul_q8_kernel<T, 4><<<grid, block, 0, stream>>>(wp, x_q8, y, M, N, K);
+        } else {
+            dim3 grid((N + 3) / 4, (M + 7) / 8);
+            matmul_q8_kernel<T, 8><<<grid, block, 0, stream>>>(wp, x_q8, y, M, N, K);
         }
     };
     auto launch_fp = [&](auto tag) {
@@ -1539,9 +1542,12 @@ void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1*
         if (M == 1) {
             dim3 grid((N + 3) / 4, 1);
             matmul_fp_kernel<T, 1><<<grid, block, 0, stream>>>(wp, x_f32, y, M, N, K);
-        } else {
-            dim3 grid((N + 3) / 4, (M + 3) / 4);
+        } else if (M <= 4) {
+            dim3 grid((N + 3) / 4, 1);
             matmul_fp_kernel<T, 4><<<grid, block, 0, stream>>>(wp, x_f32, y, M, N, K);
+        } else {
+            dim3 grid((N + 3) / 4, (M + 7) / 8);
+            matmul_fp_kernel<T, 8><<<grid, block, 0, stream>>>(wp, x_f32, y, M, N, K);
         }
     };
 
