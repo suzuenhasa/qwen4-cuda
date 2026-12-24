@@ -39,23 +39,42 @@ Without Windows WDDM overhead, about 1.0 GiB of extra GDDR6 is available for the
 
 On native Linux `v13` (`--profile`, `C=0.50`, 23 steps, 112.26 tok/s with per-layer sync), one speculative step averages `36.8 ms` total: `Embd/PLE 0.36 ms`, `Attn+HC 11.41 ms`, `Route 1.63 ms`, `MoE-Hit 9.86 ms` (down from `39.72 ms` in v10 and `13.87 ms` in v11), `MoE-Fetch+Wait 6.48 ms`, `LMHead 2.29 ms`, and `DFlash2 4.81 ms`.
 
-### Scaling to 12 GB VRAM: Native Linux (RTX 4070 12 GB `sm_89` + Ryzen 9 5900X, PCIe 4.0 x16)
+### Scaling to 12 GB VRAM: Ada Lovelace (RTX 4070 `sm_89`) & Blackwell (RTX 5070 `sm_120`)
 
-Built with `make ARCH=-arch=sm_89` (108/108 unit tests passing, 0 warnings). With 11.59 GiB free VRAM and 28.7 GiB free host RAM, 12 GB holds 82.3% of all `UD-IQ2_XS` experts (8,428/10,240) and 50.9% of all 4-bit `UD-IQ4_XS` experts (5,209/10,240) resident in GDDR6X, while pinning 100% of both quants in PCIe 4.0 host RAM (24.7 GB/s).
+With 11.6 GiB free VRAM and 32+ GB host RAM, a 12 GB GPU holds 82.2–82.4% of all `UD-IQ2_XS` experts (8,419–8,437 / 10,240) and 50.8–50.9% of all 4-bit `UD-IQ4_XS` experts (5,203–5,215 / 10,240) resident in VRAM, while pinning 100% of both quants in page-locked host RAM. All builds compile cleanly from the same source tree (`make ARCH=-arch=sm_89` or `ARCH=-arch=sm_120`, CUDA 12.9+ for `sm_120` PTX 8.8) and pass 108/108 unit tests.
 
-| Quant | Mode (96 tok, warm unless noted) | Prefill (tok/s) | Decode (tok/s) | GPU Hit | PCIe Traffic | Speculative Accept | Greedy Match |
+#### Measured Kernel Microbenchmarks (`sm_89` vs `sm_120`, Pure GPU `cudaEvent`)
+
+| Kernel & Shape | RTX 4070 `v13` (`m8n8k16`) | RTX 4070 `v14` (`sm_80+` PTX) | RTX 5070 `v15` (`sm_120` PTX) | Notes |
+|---|---:|---:|---:|---|
+| `Q4_K` `6144 x 2048` (`M=8`) | 18.23 us | **13.98 us** (1.30x) | **9.66 us** | 2-stage `cp.async.cg` + `m16n8k32` (506 / 733 GB/s) |
+| `Q5_K` `4096 x 2048` (`M=8`) | 13.79 us | **11.40 us** (1.21x) | **9.44 us** | 2-stage `cp.async.cg` + `m16n8k32` (506 / 611 GB/s) |
+| `Q6_K` `2048 x 4096` (`M=8`) | 24.73 us | **22.89 us** (1.08x) | **23.36 us** | Split-half `m16n8k16` (`ssm_out`) |
+| `Q6_K` `LMHead` `248320 x 2048` (`M=4`) | 921.05 us | **900.86 us** | **676.02 us** | 417 MB read: 91–92% of GDDR6X / GDDR7 peak |
+| `Q8_0` `12288 x 2048` (`M=1` decode) | 27.80 us | **26.61 us** | **18.35 us** | `SmemBCF` (`qkvz` L2 speed: 1,000 / 1,455 GB/s) |
+| `Q8_0` `12288 x 2048` (`M=16` prefill) | 91.86 us | **66.32 us** (1.38x) | **53.11 us** | Aligned `LDG.64` + `m16n8k32` (806 / 1,006 GB/s) |
+
+#### End-to-End 12 GB Benchmarks (`--bench`, 96 tokens, warm unless noted)
+
+* **RTX 4070 12 GB (`sm_89`):** `v13` measured on Ryzen 9 5900X + PCIe 4.0 x16 (24.7 GB/s); `v14` measured head-to-head against `v13` on an 8-core 4.9 GHz host + 12.1 GB/s PCIe (`M=1` improved 95.28 to 98.81 tok/s, prefill 471.6 to 497.5 tok/s, and speculative step time 16.81 to 16.09 ms/step; a 1-ULP split-half FP32 tie-flip on the C++ prompt shifted mean accept from 4.13 to 3.28 tok/step on that single prompt).
+* **RTX 5070 12 GB (`sm_120`, `v15`, GDDR7 672 GB/s + PCIe 5.0 x16 at 50.1 GB/s, EPYC 3.6 GHz):** Per-step GPU profile (`--profile`) drops `Attn+HC` from 8.34 to 6.06 ms, `LMHead` from 1.03 to 0.80 ms, `MoE-Hit` from 3.87 to 3.58 ms, and `DFlash2` from 2.62 to 2.25 ms (`T0 = 12.1 ms` unprofiled, `c_ram = 0.042 ms/expert`).
+
+| GPU, Version & Quant | Mode (96 tok, warm unless noted) | Prefill (tok/s) | Decode (tok/s) | GPU Hit | PCIe Traffic | Speculative Accept | Greedy Match |
 |---|---|---:|---:|---:|---:|---:|---|
-| **`UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, GPU-only)** | **497.3** | **251.99** | **100.0%** | **0.00 GiB** | **4.13 tok/step (84.7%)** | **96/96 exact** |
-| `UD-IQ2_XS` | `--hybrid --dflash` (`C=0.50`, `K=7`) | 493.4 | 250.72 | 100.0% | 0.00 GiB | 4.13 tok/step (84.7%) | — |
-| `UD-IQ2_XS` | `--streaming --dflash` (`C=0.35`, GPU-only) | 497.6 | 241.28 | 100.0% | 0.00 GiB | 4.13 tok/step (74.2%) | 96/96 exact |
-| `UD-IQ2_XS` | `--streaming --dflash --casd` (GPU-only) | 498.0 | 236.85 | 100.0% | 0.01 GiB | 4.13 tok/step (77.4%) | 96/96 exact |
-| `UD-IQ2_XS` | `--streaming` (no drafter, `M=1` ref) | 469.6 | 95.74 | 100.0% | 0.00 GiB | — | Reference |
-| `UD-IQ2_XS` | `--streaming --dflash` (cold start, 6,107 disk reads) | 38.3 | 59.67 | 82.6% | 6.10 GiB | 4.13 tok/step (74.2%) | 96/96 exact |
-| **`UD-IQ4_XS`** | **`--hybrid --dflash` (`C=0.50`, `K=7`)** | **430.4** | **160.17** | **97.1%** | **0.06 GiB** | **3.19 tok/step (70.0%)** | — |
-| **`UD-IQ4_XS`** | **`--streaming --dflash` (`C=0.35`, GPU-only)** | **323.5** | **151.43** | **96.5%** | **2.94 GiB** | **2.88 tok/step (62.0%)** | **96/96 exact** |
-| `UD-IQ4_XS` | `--streaming --dflash --casd` (GPU-only) | 341.7 | 140.49 | 97.2% | 2.43 GiB | 2.88 tok/step (62.0%) | 96/96 exact |
-| `UD-IQ4_XS` | `--streaming` (no drafter, `M=1` ref) | 276.0 | 90.73 | 94.7% | 3.32 GiB | — | Reference |
-| `UD-IQ4_XS` | `--streaming --dflash` (cold start, 6,081 disk reads) | 21.4 | 36.01 | 82.8% | 10.48 GiB | 2.88 tok/step (62.0%) | 96/96 exact |
+| **RTX 5070 12 GB `v15` `UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, GPU-only)** | **478.0** | **213.90** | **100.0%** | **0.00 GiB** | **3.28 tok/step (70.2%)** | **96/96 exact** |
+| RTX 5070 12 GB `v14` `UD-IQ2_XS` | `--streaming --dflash --casd` (GPU-only) | 474.0 | **215.63** | 99.9% | 0.05 GiB | 3.73 tok/step (66.4%) | 96/96 exact |
+| RTX 5070 12 GB `v15` `UD-IQ2_XS` | `--streaming` (no drafter, `M=1` ref) | 483.8 | 98.30 | 100.0% | 0.00 GiB | — | Reference |
+| RTX 5070 12 GB `v14` `UD-IQ2_XS` | `--streaming --dflash` (cold start, 5,935 disk reads) | 62.4 | **98.11** | 83.4% | 5.93 GiB | 3.28 tok/step (70.2%) | 96/96 exact |
+| **RTX 5070 12 GB `v15` `UD-IQ4_XS`** | **`--streaming --dflash --casd` (4-bit, GPU-only)** | **395.6** | **183.21** (`v14`: **187.15**) | **97.2%** | **2.32 GiB** | **3.13 tok/step (71.0%)** | **96/96 exact** |
+| RTX 5070 12 GB `v15` `UD-IQ4_XS` | `--streaming --dflash` (`C=0.50`, 4-bit, GPU-only) | 408.2 | 166.47 | 97.3% | 2.32 GiB | 2.50 tok/step (65.5%) | 96/96 exact |
+| RTX 5070 12 GB `v15` `UD-IQ4_XS` | `--streaming` (no drafter, `M=1` ref, 4-bit) | 374.3 | 98.03 | 95.1% | 3.16 GiB | — | Reference |
+| RTX 5070 12 GB `v14` `UD-IQ4_XS` | `--streaming --dflash` (cold start, 6,002 disk reads) | 41.3 | **67.31** | 82.7% | 10.21 GiB | 2.50 tok/step (65.5%) | 96/96 exact |
+| **RTX 4070 12 GB `v13` `UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, PCIe 4.0)** | **497.3** | **251.99** | **100.0%** | **0.00 GiB** | **4.13 tok/step (84.7%)** | **96/96 exact** |
+| RTX 4070 12 GB `v14` `UD-IQ2_XS` | `--streaming --dflash` (`C=0.50`, 16.09 ms/step) | 496.2 | 205.73 | 100.0% | 0.00 GiB | 3.28 tok/step (70.2%) | 96/96 exact |
+| RTX 4070 12 GB `v14` `UD-IQ2_XS` | `--streaming` (no drafter, `M=1` ref) | 476.4 | 98.81 | 100.0% | 0.00 GiB | — | Reference |
+| **RTX 4070 12 GB `v13` `UD-IQ4_XS`** | **`--hybrid --dflash` (`C=0.50`, 4-bit, PCIe 4.0)** | **430.4** | **160.17** | **97.1%** | **0.06 GiB** | **3.19 tok/step (70.0%)** | — |
+| RTX 4070 12 GB `v13` `UD-IQ4_XS` | `--streaming --dflash` (`C=0.35`, 4-bit, PCIe 4.0) | 323.5 | 151.43 | 96.5% | 2.94 GiB | 2.88 tok/step (62.0%) | 96/96 exact |
+| RTX 4070 12 GB `v13` `UD-IQ4_XS` | `--streaming` (no drafter, `M=1` ref, 4-bit) | 276.0 | 90.73 | 94.7% | 3.32 GiB | — | Reference |
 
 ### WSL2 on Windows (RTX 2070 8 GB + Ryzen 7 2700X)
 
@@ -82,13 +101,21 @@ WSL2 reserves ~1.2 GiB of VRAM for WDDM and caps pinned host memory at ~832 MiB 
 
 *Note:* The tables above reuse a warm expert cache on a single technical prompt (`--bench`), which reflects steady-state single-domain chat. See the controlled unseen-prompt benchmark below (`--bench-unseen`) for cold domain-shift measurements across four unrelated topics. In `--streaming --dflash`, greedy output matches standard non-speculative decoding token-for-token (96/96).
 
-### Controlled Unseen-Prompt Multi-Domain Benchmark (`--bench-unseen`, RTX 2070)
+### Controlled Unseen-Prompt Multi-Domain Benchmark (`--bench-unseen`, RTX 2070 / 4070 / 5070)
 
 To measure performance without cache leakage across runs, `--bench-unseen` resets the Tier-1 VRAM cache and frequency counters before every policy, warms only on a C++ systems prompt, and then evaluates four unrelated unseen prompts (2D plasma physics, Python `asyncio`, GWAS/HLA genetics, and Late Bronze Age history; 96 tokens each = 384 unseen tokens per policy).
 
 | Environment, Model & Mode | Policy | Unseen Decode (tok/s) | GPU Hit | Total PCIe / CPU Misses | Draft Accept | Greedy Match |
 |---|---|---:|---:|---:|---:|---|
-| Linux 4070 12 GB `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 95.63 | 97.7% | 3.39 GiB | — | Reference |
+| Linux 5070 12 GB `v15` `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 97.51 | 97.6% | 3.50 GiB | — | Reference |
+| Linux 5070 12 GB `v15` `UD-IQ2_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 138.67 | 98.4% | 4.38 GiB | 29.5% | 384/384 exact |
+| Linux 5070 12 GB `v15` `UD-IQ2_XS` (`--streaming`) | `DFlash2` static `C=0.35` | 180.99 | 97.8% | 3.54 GiB | 69.9% | 384/384 exact |
+| **Linux 5070 12 GB `v15` `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` `--casd` (cache-aware)** | **184.27** | **97.9%** | **3.63 GiB** | **60.0%** | **384/384 exact** |
+| Linux 5070 12 GB `v15` `UD-IQ4_XS` (`--streaming`) | No speculation (`M=1` ref) | 87.41 | 79.9% | 48.16 GiB | — | Reference |
+| Linux 5070 12 GB `v15` `UD-IQ4_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 85.09 | 82.3% | 69.55 GiB | 22.9% | 384/384 exact |
+| **Linux 5070 12 GB `v15` `UD-IQ4_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **121.93** | **79.9%** | **48.97 GiB** | **54.1%** | **384/384 exact** |
+| Linux 5070 12 GB `v15` `UD-IQ4_XS` (`--streaming`) | `DFlash2` `--casd` (cache-aware) | 120.31 | 79.4% | 49.95 GiB | 57.2% | 384/384 exact |
+| Linux 4070 12 GB `v13` `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 95.63 | 97.7% | 3.39 GiB | — | Reference |
 | Linux 4070 12 GB `UD-IQ2_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 116.75 | 98.4% | 4.50 GiB | 28.2% | 384/384 exact |
 | **Linux 4070 12 GB `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **168.12** | **97.8%** | **3.47 GiB** | **69.1%** | **384/384 exact** |
 | Linux 4070 12 GB `UD-IQ2_XS` (`--streaming`) | `DFlash2` `--casd` (cache-aware) | 162.18 | 98.0% | 3.55 GiB | 56.7% | 384/384 exact |
@@ -132,8 +159,11 @@ On native Linux `v13` (`UD-IQ2_XS`, 44.5% VRAM residency), cold domain-shift uns
 * **`--hybrid` (GPU hits + CPU misses):** Runs GPU cache hits and shared experts on the RTX 2070 while evaluating cold misses in place on CPU threads using AVX2/FMA. Only the small 8 KB/token activation outputs cross PCIe, keeping PCIe traffic near zero (~0.1–0.2 GiB per 96 tokens) while promoting frequently hit experts into VRAM using a two-pass batch planner.
 * **`--vram-only` (experimental):** Pins a fixed subset of experts in VRAM with no CPU sync. Kept for comparison; `--streaming` and `--hybrid` are faster and preserve all 256 experts.
 
-### GPU and CPU Kernel Details (`sm_75` Inline PTX + Tensor Cores + AVX2)
-* **Turing INT8 Tensor Cores (`mma.sync.aligned.m8n8k16`):** Coalesced shared-memory staging paired with inline PTX `mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32` computes `Q4_K`, `Q5_K`, `Q6_K` (all `M >= 1`), and `Q8_0` (`M > 8` prefill) in a single weight-read pass for up to 8 tokens per tile. Using the same `IMMA` accumulation order across `M = 1..8` keeps speculative verification bit-identical (96/96) to single-token decode while speeding up `Q6_K` LM-head (`248,320 x 2,048`) by 3.1x at `M = 6` (9.27 to 2.96 ms), `Q4_K` DFlash2 layers by up to 2.2x, and `Q5_K` projections to 223 GB/s.
+### GPU and CPU Kernel Details (`sm_75` / `sm_89` / `sm_120` Inline PTX + Tensor Cores + AVX2)
+* **Architecture-tiered INT8 Tensor Cores & Async DMA (`sm_75` / `sm_80+` / `sm_120`):**
+  * **Turing (`sm_75`):** Coalesced shared-memory staging paired with inline PTX `mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32` computes `Q4_K`, `Q5_K`, `Q6_K` (all `M >= 1`), and `Q8_0` (`M > 8` prefill) in a single weight-read pass for up to 8 tokens per tile. Using the same `IMMA` accumulation order across `M = 1..8` keeps speculative verification bit-identical (96/96) to single-token decode while speeding up `Q6_K` LM-head (`248,320 x 2,048`) by 3.1x at `M = 6` (9.27 to 2.96 ms), `Q4_K` DFlash2 layers by up to 2.2x, and `Q5_K` projections to 223 GB/s.
+  * **Ampere / Ada (`sm_80+`, `v14`):** Automatically upgrades to 2-stage `cp.async.cg.shared.global` (`LDGSTS.E.BYPASS.128`) hardware DMA + wider `mma.sync.aligned.m16n8k32` (`Q4_K`, `Q5_K`, `Q8_0` with aligned `LDG.64` loads) and `m16n8k16` (`Q6_K`), L1-evict-first 256B L2-prefetched routed MoE loads (`ld.global.nc.L1::evict_first.L2::256B`), and single-instruction hardware warp reductions (`redux.sync.add.s32`, plus IEEE-754 order-preserving `redux.sync.max.u32` / `s32`), reaching 91–100% of RTX 4070 GDDR6X bandwidth across `Q4_K` (1.30x), `Q5_K` (1.21x), `Q6_K` (1.08x), and `Q8_0` prefill (1.38x).
+  * **Blackwell (`sm_120`, `v15`, CUDA 12.9+ / PTX 8.8):** Adds direct-register 256-bit global vector loads and stores (`ld.global.nc.v8.f32` / `st.global.v8.f32` -> `LDG.E.ENL2.256` / `STG.E.ENL2.256`) in INT8 GQA FlashDecoding and deterministic MoE partial reduction, plus spill-free `Q5_K` launch bounds on `sm_120` (see [docs/ptx_arch_roadmap.md](docs/ptx_arch_roadmap.md)).
 * **Zero-spill SMEM-grid typed MoE kernels (`IQ2_*`, `IQ3_*`, `IQ4_XS`, `Q4_K`):** Moving `ExpertGroupTask` descriptors out of per-thread registers into `__shared__` memory eliminated 120–192 B/thread local-memory stack spills (`STACK: 0` across all 13 typed MoE kernels and 4 `IMMA` kernels in `cuobjdump`). Staging GGML's 1–8 KB IQ codebook tables into shared memory (`LDS.64`/`LDS.32`), switching packed sign selection in `apply_iq_signs_4x` and `decode_iq4nl_4x` to single-instruction inline PTX `lop3.b32(..., 0xD8)`, and tiling `MoE Down` at 64 rows/CTA cut `MoE Down` latency by 3.3–4.4x (`IQ2_S`: 0.333 to 0.089 ms, `IQ3_XXS`: 0.33 to 0.075 ms, `Q4_K`: 0.26 to 0.078 ms), reduced pure-GPU step time from 73.8 to 48.1 ms/step (1.53x), and raised WSL2 `UD-IQ2_XS` decode from 58.32 (`v12`) to 73.51 tok/s (`+26.0%` at identical 35.3–35.6% VRAM).
 * **4-bit `IQ4_XS` register unpacking & `Q8_0` / `Q6_K` paths:** `IQ4_XS` unpacks nonlinear codebook nibbles in registers with inline PTX `prmt.b32` + `lop3.b32` instead of constant-memory lookups. `Q8_0` uses bank-conflict-free 2-lane blocks (with Split-K for short-N/long-K projections and `IMMA` for prefill) and `Q6_K` uses a dedicated small-K shared-memory kernel for `K < 1024`.
 * **Long-context sparse attention (`--max-ctx` up to 64K+):** The QSA block indexer uses a 256-thread parallel binary-search top-K kernel backed by a global scratch buffer instead of a 48 KB shared-memory cap. On an 8 GB RTX 2070, `UD-IQ2_XS` holds 32K–64K KV caches alongside 2,883–3,600 resident experts (verified 100% verbatim needle recall at 14,699 tokens with 74.6 tok/s prefill in `--max-ctx 32768`, and 48.53 tok/s warm decode in `--max-ctx 65536`).

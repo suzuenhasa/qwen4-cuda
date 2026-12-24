@@ -30,11 +30,33 @@ __device__ __forceinline__ int warp_reduce_sum_i32(int val) {
 }
 
 __device__ __forceinline__ float warp_reduce_max(float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // IEEE-754 order-preserving signed-int bijection -> single hardware REDUX.MAX.S32 (Ada & Blackwell)!
+    int32_t s = __float_as_int(val);
+    s ^= (s >> 31) & 0x7FFFFFFF;
+    int32_t m;
+    asm("redux.sync.max.s32 %0, %1, 0xffffffff;" : "=r"(m) : "r"(s));
+    m ^= (m >> 31) & 0x7FFFFFFF;
+    return __int_as_float(m);
+#else
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, offset));
     }
     return val;
+#endif
+}
+
+__device__ __forceinline__ float warp_reduce_max_abs(float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // Sign-bit cleared IEEE-754 float -> single hardware REDUX.MAX.U32!
+    uint32_t u = __float_as_uint(val) & 0x7FFFFFFFu;
+    uint32_t m;
+    asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(m) : "r"(u));
+    return __uint_as_float(m);
+#else
+    return warp_reduce_max(fabsf(val));
+#endif
 }
 
 __device__ __forceinline__ int load_i32_u(const void* p) {
@@ -153,6 +175,28 @@ __device__ __forceinline__ int ldg_moe_i32_u(const void* p) {
     return (int)ldg_moe(h) | ((int)ldg_moe(h + 1) << 16);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+// Blackwell sm_100/sm_120 (PTX 8.8+) 256-bit (32-byte) direct-register FP32 vector load/store (LDG.E.256 / STG.E.256)!
+__device__ __forceinline__ void ldg256_f32(const float* p, float dst[8]) {
+    asm volatile(
+        "ld.global.nc.v8.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];\n"
+        : "=f"(dst[0]), "=f"(dst[1]), "=f"(dst[2]), "=f"(dst[3]),
+          "=f"(dst[4]), "=f"(dst[5]), "=f"(dst[6]), "=f"(dst[7])
+        : "l"(p)
+    );
+}
+
+__device__ __forceinline__ void stg256_f32(float* p, const float src[8]) {
+    asm volatile(
+        "st.global.v8.f32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};\n"
+        :: "l"(p),
+           "f"(src[0]), "f"(src[1]), "f"(src[2]), "f"(src[3]),
+           "f"(src[4]), "f"(src[5]), "f"(src[6]), "f"(src[7])
+        : "memory"
+    );
+}
+#endif
+
 __device__ __forceinline__ uint32_t load_u32_bytes(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -199,7 +243,7 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_
 }
 
 __device__ __forceinline__ void warp_store_q8_1(float v, block_q8_1* dst, int lane) {
-    float amax = warp_reduce_max(fabsf(v));
+    float amax = warp_reduce_max_abs(v);
     float d = amax / 127.0f;
     float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int q = max(-127, min(127, __float2int_rn(v * inv_d)));
@@ -1796,7 +1840,12 @@ __global__ void __launch_bounds__(256, 3) matmul_q4_K_imma_kernel(
 #endif
 }
 
-__global__ void __launch_bounds__(256, 3) matmul_q5_K_imma_kernel(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__global__ void __launch_bounds__(256, 2)
+#else
+__global__ void __launch_bounds__(256, 3)
+#endif
+matmul_q5_K_imma_kernel(
         const block_q5_K* __restrict__ W,
         const block_q8_1* __restrict__ X,
         float* __restrict__ Y,
@@ -3280,12 +3329,18 @@ __global__ void attn_gqa_gated_i8_kernel(const float* __restrict__ q,
     // Contiguous mapping: lane owns dims [lane*8 .. lane*8 + 7] for direct int32 __dp4a!
     float qf[8];
     float qamax = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    ldg256_f32(q_ptr + lane * 8, qf);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) qamax = fmaxf(qamax, fabsf(qf[i]));
+#else
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         qf[i] = q_ptr[lane * 8 + i];
         qamax = fmaxf(qamax, fabsf(qf[i]));
     }
-    qamax = warp_reduce_max(qamax);
+#endif
+    qamax = warp_reduce_max_abs(qamax);
     float qd = (qamax / 127.0f) * rsqrtf((float)head_dim);
     float inv_qd = (qamax > 0.0f) ? (127.0f / qamax) : 0.0f;
 
@@ -3356,12 +3411,23 @@ __global__ void attn_gqa_gated_i8_kernel(const float* __restrict__ q,
     }
 
     float inv_s = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    float gv[8], ov[8];
+    ldg256_f32(g_ptr + lane * 8, gv);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float sig = 1.0f / (1.0f + expf(-gv[i]));
+        ov[i] = acc[i] * inv_s * sig;
+    }
+    stg256_f32(o_ptr + lane * 8, ov);
+#else
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         int d = lane * 8 + i;
         float sig = 1.0f / (1.0f + expf(-g_ptr[d]));
         o_ptr[d] = acc[i] * inv_s * sig;
     }
+#endif
 }
 
 // QSA Indexer key store + pooling kernel
@@ -4047,7 +4113,7 @@ moe_gate_up_iq_typed_kernel(
 
         if (warp < cur_n) {
             float v     = s_act[warp][lane];
-            float amax  = warp_reduce_max(fabsf(v));
+            float amax  = warp_reduce_max_abs(v);
             float d     = amax / 127.0f;
             float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
             int q       = max(-127, min(127, __float2int_rn(v * inv_d)));
@@ -4583,6 +4649,40 @@ __global__ void moe_reduce_shexp_kernel(const float* __restrict__ part_out,
                                         uint64_t gpu_mask_packed,
                                         float* __restrict__ out,
                                         int M, int D, int K_experts) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    // Blackwell sm_100/sm_120: 8 floats/thread via direct-register LDG.E.256 + STG.E.256 (0 SMEM, 0 spills!)
+    int vidx = blockIdx.x * blockDim.x + threadIdx.x;
+    int D8 = D >> 3;
+    if (vidx >= M * D8) return;
+    int m = vidx / D8;
+    int d = (vidx - m * D8) << 3;
+    size_t base_idx = (size_t)m * D + d;
+
+    float g = 1.0f / (1.0f + expf(-sh_scalar[m]));
+    float acc[8];
+    ldg256_f32(sh_out + base_idx, acc);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] *= g;
+
+    uint32_t mask_m = (uint32_t)((gpu_mask_packed >> (m * K_experts)) & ((1ULL << K_experts) - 1ULL));
+    const float* pbase = part_out + (size_t)m * K_experts * D + d;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < K_experts && ((mask_m >> k) & 1u)) {
+            float pv[8];
+            ldg256_f32(pbase + (size_t)k * D, pv);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] += pv[i];
+        }
+    }
+    if (cpu_out != nullptr) {
+        float cv[8];
+        ldg256_f32(cpu_out + base_idx, cv);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] += cv[i];
+    }
+    stg256_f32(out + base_idx, acc);
+#else
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= M * D) return;
     int m = idx / D;
@@ -4601,6 +4701,7 @@ __global__ void moe_reduce_shexp_kernel(const float* __restrict__ part_out,
     }
     if (cpu_out != nullptr) acc += cpu_out[idx];
     out[idx] = acc;
+#endif
 }
 
 // Greedy argmax per row (1 block = 256 threads per token)
@@ -5094,7 +5195,11 @@ void moe_batched_down_part(const ExpertGroupTask* d_groups, int max_groups,
 void moe_reduce_shexp(const float* part_out, const float* sh_out, const float* sh_scalar,
                       const float* cpu_out, uint64_t gpu_mask_packed,
                       float* out, int M, int D, int K_experts, cudaStream_t stream) {
-    int total = M * D;
+    static const bool use_sm100_v8 = []() {
+        cudaFuncAttributes attr{};
+        return (cudaFuncGetAttributes(&attr, moe_reduce_shexp_kernel) == cudaSuccess) && (attr.binaryVersion >= 100);
+    }();
+    int total = use_sm100_v8 ? (M * (D >> 3)) : (M * D);
     moe_reduce_shexp_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
         part_out, sh_out, sh_scalar, cpu_out, gpu_mask_packed, out, M, D, K_experts);
 }
