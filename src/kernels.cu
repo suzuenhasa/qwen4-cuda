@@ -15,6 +15,20 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
     return val;
 }
 
+__device__ __forceinline__ int warp_reduce_sum_i32(int val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int out;
+    asm("redux.sync.add.s32 %0, %1, 0xffffffff;" : "=r"(out) : "r"(val));
+    return out;
+#else
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xFFFFFFFFu, val, offset);
+    }
+    return val;
+#endif
+}
+
 __device__ __forceinline__ float warp_reduce_max(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -189,7 +203,7 @@ __device__ __forceinline__ void warp_store_q8_1(float v, block_q8_1* dst, int la
     float d = amax / 127.0f;
     float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     int q = max(-127, min(127, __float2int_rn(v * inv_d)));
-    float sum_q = warp_reduce_sum((float)q);
+    float sum_q = (float)warp_reduce_sum_i32(q);
     dst->qs[lane] = (int8_t)q;
     if (lane == 0) {
         dst->d = d;
@@ -1372,12 +1386,17 @@ __global__ void __launch_bounds__(256, 2) matmul_q6_K_smallk_kernel(const block_
 //     - Ampere/Ada/Blackwell sm_80+: 2-stage cp.async.cg DMA + wider
 //       mma.sync.m16n8k32 (16x8x32) / m16n8k16 (16x8x16) + L2::256B prefetch!
 // =========================================================================
-__global__ void __launch_bounds__(256, 3) matmul_q8_0_imma_kernel(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(128, 4)
+#else
+__global__ void __launch_bounds__(256, 3)
+#endif
+matmul_q8_0_imma_kernel(
         const block_q8_0* __restrict__ W,
         const block_q8_1* __restrict__ X,
         float* __restrict__ Y,
         int M, int N, int K) {
-    int warp   = threadIdx.y; // 0..7
+    int warp   = threadIdx.y; // 0..3 (sm_80+) or 0..7 (sm_75)
     int lane   = threadIdx.x; // 0..31
     int tid    = warp * 32 + lane;
     int grp    = lane >> 2;   // 0..7
@@ -1389,24 +1408,23 @@ __global__ void __launch_bounds__(256, 3) matmul_q8_0_imma_kernel(
     int tok1   = t4 * 2 + 1;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    int wp      = warp >> 1; // 0..3
-    int half    = warp & 1;  // 0..1
-    int tid64   = half * 32 + lane;
-    int wp_row0 = (blockIdx.x * 4 + wp) * 16;
-    int row_lo  = wp_row0 + grp;
-    int row_hi  = row_lo + 8;
+    int warp_row0 = (blockIdx.x * 4 + warp) * 16;
+    int row_lo    = warp_row0 + grp;
+    int row_hi    = row_lo + 8;
 
     __shared__ int      s_xq[4][8][9];
     __shared__ float    s_xd[4][8];
-    __shared__ uint16_t s_w[4][16][68]; // 4 pairs x 16 rows x 136 B = 8,704 B
-    __shared__ float    s_red[4][32][4];
+    alignas(8) __shared__ uint32_t s_w[4][16][34]; // 4 warps x 16 rows x 136 B = 8,704 B
 
     float acc_lo0 = 0.0f, acc_lo1 = 0.0f, acc_hi0 = 0.0f, acc_hi1 = 0.0f;
+    bool aligned64 = (((uintptr_t)W & 7u) == 0u) && ((nb & 3) == 0);
 
     for (int b0 = 0; b0 < nb; b0 += 4) {
         int b_lim = min(4, nb - b0);
-        {
-            int blk = tid >> 6, rem = tid & 63, tok = rem >> 3, kw = rem & 7;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int idx = pass * 128 + tid;
+            int blk = idx >> 6, rem = idx & 63, tok = rem >> 3, kw = rem & 7;
             if (blk < b_lim && tok < cur_m) {
                 const block_q8_1& xb = X[(size_t)(m_base + tok) * nb + (b0 + blk)];
                 s_xq[blk][tok][kw] = reinterpret_cast<const int*>(xb.qs)[kw];
@@ -1416,25 +1434,34 @@ __global__ void __launch_bounds__(256, 3) matmul_q8_0_imma_kernel(
                 if (kw == 0) s_xd[blk][tok] = 0.0f;
             }
         }
-        int n_u16 = b_lim * 17;
-        #pragma unroll
-        for (int r = 0; r < 16; ++r) {
-            int rr = min(wp_row0 + r, N - 1);
-            const uint16_t* src16 = reinterpret_cast<const uint16_t*>(W + (size_t)rr * nb + b0);
-            s_w[wp][r][tid64] = (tid64 < n_u16) ? ldg_moe(src16 + tid64) : (uint16_t)0;
-            if (tid64 < 4) {
-                int idx = 64 + tid64;
-                s_w[wp][r][idx] = (idx < n_u16) ? ldg_moe(src16 + idx) : (uint16_t)0;
+        if (aligned64 && b_lim == 4) {
+            // 16 rows x 17 uint2 (136 B) = 272 LDG.64 loads across 32 lanes (L2-cached __ldg!)
+            #pragma unroll
+            for (int c = lane; c < 272; c += 32) {
+                int r  = c / 17;
+                int q  = c - r * 17;
+                int rr = min(warp_row0 + r, N - 1);
+                const uint2* src64 = reinterpret_cast<const uint2*>(W + (size_t)rr * nb + b0);
+                reinterpret_cast<uint2*>(s_w[warp][r])[q] = __ldg(src64 + q);
+            }
+        } else {
+            int n_u16 = b_lim * 17;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                int rr = min(warp_row0 + r, N - 1);
+                const uint16_t* src16 = reinterpret_cast<const uint16_t*>(W + (size_t)rr * nb + b0);
+                uint16_t* dst16 = reinterpret_cast<uint16_t*>(s_w[warp][r]);
+                dst16[lane]      = (lane < n_u16)      ? __ldg(src16 + lane)      : (uint16_t)0;
+                dst16[lane + 32] = (lane + 32 < n_u16) ? __ldg(src16 + lane + 32) : (uint16_t)0;
+                if (lane < 4) dst16[64 + lane] = (64 + lane < n_u16) ? __ldg(src16 + 64 + lane) : (uint16_t)0;
             }
         }
         __syncthreads();
 
-        const uint16_t* lo16 = s_w[wp][grp];
-        const uint16_t* hi16 = s_w[wp][grp + 8];
-        int bi0 = half * 2;
+        const uint16_t* lo16 = reinterpret_cast<const uint16_t*>(s_w[warp][grp]);
+        const uint16_t* hi16 = reinterpret_cast<const uint16_t*>(s_w[warp][grp + 8]);
         #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            int bi = bi0 + j;
+        for (int bi = 0; bi < 4; ++bi) {
             if (b0 + bi >= nb) break;
             const uint16_t* bpl = lo16 + bi * 17;
             const uint16_t* bph = hi16 + bi * 17;
@@ -1457,22 +1484,13 @@ __global__ void __launch_bounds__(256, 3) matmul_q8_0_imma_kernel(
         __syncthreads();
     }
 
-    if (half == 1) {
-        s_red[wp][lane][0] = acc_lo0; s_red[wp][lane][1] = acc_lo1;
-        s_red[wp][lane][2] = acc_hi0; s_red[wp][lane][3] = acc_hi1;
+    if (row_lo < N) {
+        if (tok0 < cur_m) Y[(size_t)(m_base + tok0) * N + row_lo] = acc_lo0;
+        if (tok1 < cur_m) Y[(size_t)(m_base + tok1) * N + row_lo] = acc_lo1;
     }
-    __syncthreads();
-    if (half == 0) {
-        acc_lo0 += s_red[wp][lane][0]; acc_lo1 += s_red[wp][lane][1];
-        acc_hi0 += s_red[wp][lane][2]; acc_hi1 += s_red[wp][lane][3];
-        if (row_lo < N) {
-            if (tok0 < cur_m) Y[(size_t)(m_base + tok0) * N + row_lo] = acc_lo0;
-            if (tok1 < cur_m) Y[(size_t)(m_base + tok1) * N + row_lo] = acc_lo1;
-        }
-        if (row_hi < N) {
-            if (tok0 < cur_m) Y[(size_t)(m_base + tok0) * N + row_hi] = acc_hi0;
-            if (tok1 < cur_m) Y[(size_t)(m_base + tok1) * N + row_hi] = acc_hi1;
-        }
+    if (row_hi < N) {
+        if (tok0 < cur_m) Y[(size_t)(m_base + tok0) * N + row_hi] = acc_hi0;
+        if (tok1 < cur_m) Y[(size_t)(m_base + tok1) * N + row_hi] = acc_hi1;
     }
 #else
     int warp_row0 = (blockIdx.x * 8 + warp) * 8;
@@ -3305,7 +3323,7 @@ __global__ void attn_gqa_gated_i8_kernel(const float* __restrict__ q,
         // Each warp computes Q_h . K via 2 hardware Turing __dp4a instructions!
         int idot = dp4a(q_i32_0, s_k[lane * 2 + 0], 0);
         idot     = dp4a(q_i32_1, s_k[lane * 2 + 1], idot);
-        float dot = warp_reduce_sum((float)idot) * (qd * s_ks);
+        float dot = (float)warp_reduce_sum_i32(idot) * (qd * s_ks);
 
         float new_max = fmaxf(max_l, dot);
         float alpha = (max_l == -FLT_MAX) ? 0.0f : expf(max_l - new_max);
@@ -4033,7 +4051,7 @@ moe_gate_up_iq_typed_kernel(
             float d     = amax / 127.0f;
             float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
             int q       = max(-127, min(127, __float2int_rn(v * inv_d)));
-            float sum_q = warp_reduce_sum((float)q);
+            float sum_q = (float)warp_reduce_sum_i32(q);
             block_q8_1* dst = inter_q8 + (size_t)(s_grp.inter_base + t0 + warp) * (inter >> 5) + blk_out;
             dst->qs[lane] = (int8_t)q;
             if (lane == 0) { dst->d = d; dst->s = d * sum_q; }
@@ -4198,7 +4216,7 @@ __global__ void __launch_bounds__(256, 2) moe_batched_gate_up_silu_q8_kernel(
             float d = amax / 127.0f;
             float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
             int q = max(-127, min(127, __float2int_rn(v * inv_d)));
-            float sum_q = warp_reduce_sum((float)q);
+            float sum_q = (float)warp_reduce_sum_i32(q);
 
             block_q8_1* dst = inter_q8 + (size_t)(s_grp.inter_base + t0 + warp) * (inter / 32) + blk_out;
             dst->qs[lane] = (int8_t)q;
@@ -4662,7 +4680,11 @@ void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1*
                 return;
             }
             if (M > 8 && (K & 31) == 0 && N > 1024) {
-                matmul_q8_0_imma_kernel<<<dim3((N + 63) / 64, (M + 7) / 8), dim3(32, 8), 0, stream>>>(
+                static const bool q8_sm80 = []() {
+                    cudaFuncAttributes attr{};
+                    return (cudaFuncGetAttributes(&attr, matmul_q8_0_imma_kernel) == cudaSuccess) && (attr.binaryVersion >= 80);
+                }();
+                matmul_q8_0_imma_kernel<<<dim3((N + 63) / 64, (M + 7) / 8), q8_sm80 ? dim3(32, 4) : dim3(32, 8), 0, stream>>>(
                     reinterpret_cast<const block_q8_0*>(wp), x_q8, y, M, N, K);
                 return;
             }
