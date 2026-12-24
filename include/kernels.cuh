@@ -34,6 +34,7 @@ struct ExpertGroupTask {
     int32_t     tok_idx[8];
     float       weight[8];
     int32_t     inter_base;  // offset into inter_q8 [total_pairs, inter/32]
+    uint8_t     slot_k[8];   // exact router rank [0..7] for deterministic atomic-free reduction!
 };
 
 namespace q4k {
@@ -75,13 +76,30 @@ void hc_init_broadcast(const float* embd, float* res_hc, int M, int hc, int D, c
 void rmsnorm_grouped(const float* x, const float* gamma, float* out,
                      int M, int hc, int D, float eps, cudaStream_t stream);
 
+// Fused Grouped RMSNorm + inline Q8_1 quantization (eliminates global FP32 round-trip!)
+void rmsnorm_grouped_q8(const float* x, const float* gamma, float* out_f32, block_q8_1* out_q8,
+                        int M, int hc, int D, float eps, cudaStream_t stream);
+
+// Fused HC Post-Combine + Next Grouped RMSNorm + inline Q8_1 quantization!
+void hc_post_combine_rmsnorm_q8(float* res_hc, const float* block_out, const float* inject,
+                                const float* gamma, float* out_f32, block_q8_1* out_q8,
+                                int M, int hc, int D, float eps, cudaStream_t stream);
+
 // Flat RMSNorm: x [M, N] -> out [M, N], gamma [N]
 void rmsnorm_flat(const float* x, const float* gamma, float* out,
                   int M, int N, float eps, cudaStream_t stream);
 
+// Fused Flat RMSNorm + inline Q8_1 quantization (out_f32 may be nullptr!)
+void rmsnorm_flat_q8(const float* x, const float* gamma, float* out_f32, block_q8_1* out_q8,
+                     int M, int N, float eps, cudaStream_t stream);
+
 // Split [M, lr + hc] -> lo [M, lr] = silu(scale * in[0..lr-1]), inject [M, hc] = scale * in[lr..lr+hc-1]
 void hc_split_scale_silu(const float* lo_inject, float* lo, float* inject,
                          int M, int lr, int hc, float scale, cudaStream_t stream);
+
+// Fused Split + Scale + SiLU + inline Q8_1 quantization of lo! (lo_f32 may be nullptr)
+void hc_split_scale_silu_q8(const float* lo_inject, float* lo_f32, block_q8_1* lo_q8, float* inject,
+                            int M, int lr, int hc, float scale, cudaStream_t stream);
 
 // Scale + SiLU in-place (for head HC which has no inject)
 void scale_silu_inplace(float* x, int n, float scale, cudaStream_t stream);
@@ -89,6 +107,10 @@ void scale_silu_inplace(float* x, int n, float scale, cudaStream_t stream);
 // Fused HC pre-gated collapse: mixed[m, d] = (1/hc) * sum_c xn[m, c, d] * sigmoid(gate[m, c, d])
 void hc_pre_gated(const float* xn, const float* gate, float* mixed,
                   int M, int hc, int D, cudaStream_t stream);
+
+// Fused HC pre-gated collapse + inline Q8_1 quantization!
+void hc_pre_gated_q8(const float* xn, const float* gate, float* mixed_f32, block_q8_1* mixed_q8,
+                     int M, int hc, int D, cudaStream_t stream);
 
 // Fused HC post-combine: res_hc[m, c, d] += block_out[m, d] * (2.0f * sigmoid(inject[m, c]))
 void hc_post_combine(float* res_hc, const float* block_out, const float* inject,
@@ -164,6 +186,16 @@ void gdn_norm_gated(
     float*       out,         // [M, 4096]
     int M, float eps, cudaStream_t stream);
 
+// Fused GDN RMSNorm * sigmoid(z) + inline Q8_1 quantization (out_f32 may be nullptr!)
+void gdn_norm_gated_q8(
+    const float* attn_out,
+    const float* ssm_norm,
+    const float* qkvz,
+    int          stride_qkvz,
+    float*       out_f32,
+    block_q8_1*  out_q8,
+    int M, float eps, cudaStream_t stream);
+
 // -------------------------------------------------------------------------
 // 6. Full / QSA Attention Ops (10 full layers + 1 MTP layer)
 // -------------------------------------------------------------------------
@@ -236,6 +268,9 @@ void add_f32_inplace(float* dst, const float* src, int n, cudaStream_t stream);
 // Fused SiLU(gate) * up -> act_mid [M, inter]
 void silu_mul_f32(const float* gate, const float* up, float* out, int n, cudaStream_t stream);
 
+// Fused SiLU(gate) * up -> Q8_1 directly (zero FP32 global write/read!)
+void silu_mul_q8(const float* gate, const float* up, block_q8_1* out_q8, int n, cudaStream_t stream);
+
 // Add sigmoid-gated shared expert: out[m, d] += shexp[m, d] * sigmoid(sh_gate[m])
 void add_gated_shexp(float* out, const float* shexp, const float* sh_gate,
                      int M, int D, cudaStream_t stream);
@@ -277,6 +312,31 @@ void moe_batched_down_accum(
     int                    inter,        // 512
     int                    D,            // 2048
     cudaStream_t           stream);
+
+// Deterministic Atomic-Free MoE Phase 2: writes weighted expert outputs into dedicated
+// part_out[(tok * K_experts + slot_k) * D + row] with SMEM-staged inter_q8 (ZERO atomicAdd!)
+void moe_batched_down_part(
+    const ExpertGroupTask* d_groups,
+    int                    max_groups,
+    const int32_t*         d_n_groups,   // optional GPU count (nullptr -> max_groups)
+    const block_q8_1*      inter_q8,     // [total_pairs, inter/32]
+    float*                 part_out,     // [M * K_experts * D]
+    int                    inter,        // 512
+    int                    D,            // 2048
+    int                    K_experts,    // 8
+    cudaStream_t           stream);
+
+// Fused Deterministic Epilogue: out[m,d] = shexp[m,d]*sigmoid(sh_gate[m]) + sum_{k=0..7} part[m,k,d] (+ cpu_out[m,d])
+// Bit (m*8 + k) of gpu_mask_packed selects whether GPU wrote part[m,k] (zero cudaMemset needed!)
+void moe_reduce_shexp(
+    const float* part_out,
+    const float* sh_out,
+    const float* sh_scalar,
+    const float* cpu_out,          // optional (nullptr if no CPU experts)
+    uint64_t     gpu_mask_packed,  // bit (m*K_experts + k) == 1 if GPU wrote slot (m,k)
+    float*       out,
+    int M, int D, int K_experts,
+    cudaStream_t stream);
 
 // Greedy argmax on GPU (returns token id per row in out_ids[M])
 void argmax_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t stream);

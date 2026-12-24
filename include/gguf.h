@@ -54,6 +54,8 @@ struct GGUFFile {
     bool read_tensor_slice(const GGUFTensorInfo& ti, size_t byte_offset, void* dst, size_t nbytes) const;
     // Advise OS to drop page cache for a tensor range after uploading to GPU
     void drop_page_cache(const GGUFTensorInfo& ti) const;
+    // Advise OS to drop page cache for a single expert slice (prevents RAM pool + OS page cache doubling & swap thrash!)
+    void drop_slice_page_cache(const GGUFTensorInfo& ti, size_t byte_offset, size_t nbytes) const;
 
     uint32_t get_u32(const std::string& k, uint32_t def = 0) const;
     int32_t  get_i32(const std::string& k, int32_t def = 0) const;

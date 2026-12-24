@@ -149,6 +149,7 @@ struct GenerateOptions {
     bool  profile = false;
     MoEMode moe_mode = MoEMode::STREAMING_PCIE;
     uint32_t lfu_promote_thresh = 2;
+    int      coexec_cpu_max     = 0; // Dual-Pipe Co-Execution: offload up to N cold 1-tok misses/layer to AVX2 while PCIe DMAs!
 };
 
 struct StageProfile {
@@ -159,6 +160,7 @@ struct StageProfile {
     double moe_fetch_ms  = 0.0; // CPU memcpy/pread + async H2D issue
     double moe_wait_ms   = 0.0; // GPU wait for DMA + miss compute
     double lm_head_ms    = 0.0;
+    double dflash_ms     = 0.0; // DFlash2 propose + inject + rollback
     int    n_calls       = 0;
     void reset() { *this = StageProfile{}; }
 };
@@ -186,7 +188,8 @@ public:
               size_t vram_cache_mb = 0, // 0 = auto-size to fill RTX 2070 safely
               size_t ram_cache_mb  = 0, // 0 = auto-size to available RAM
               bool   load_mtp      = true,
-              const std::string& dflash_gguf_path = "");
+              const std::string& dflash_gguf_path = "",
+              int    n_workers     = 8);
 
     void reset_state();
 
@@ -234,9 +237,10 @@ private:
     static constexpr int MAX_BATCH = 8; // max tokens per forward chunk (prefill / MTP verify)
 
     // Streams & events for Compute / PCIe DMA overlap
-    cudaStream_t compute_stream_ = nullptr;
-    cudaStream_t copy_stream_    = nullptr;
-    cudaEvent_t  dma_done_event_ = nullptr;
+    cudaStream_t compute_stream_  = nullptr;
+    cudaStream_t copy_stream_     = nullptr;
+    cudaEvent_t  dma_done_event_  = nullptr;
+    cudaEvent_t  router_ready_ev_ = nullptr;
 
     // CPU-resident large tables (0 MB VRAM!)
     const GGUFTensorInfo* ti_tok_embd_ = nullptr;
@@ -330,6 +334,7 @@ private:
     float*      d_sh_scalar_   = nullptr; // [MAX_BATCH]
     block_q8_1* d_x_q8_        = nullptr; // [MAX_BATCH, 8192/32]
     block_q8_1* d_moe_inter_q8_= nullptr; // [MAX_BATCH * 8, 512/32]
+    float*      d_moe_part_    = nullptr; // [MAX_BATCH * 8, 2048] (512 KB deterministic atomic-free buffer!)
     ExpertGroupTask* d_hit_groups_  = nullptr; // [MAX_BATCH * 8]
     ExpertGroupTask* d_miss_groups_ = nullptr; // [MAX_BATCH * 8]
     int32_t*         d_n_groups_    = nullptr; // [1] for zero-sync VRAM-only GPU dispatch!
@@ -355,16 +360,19 @@ private:
     ExpertCache::ResolvedBatch resolved_batch_;
     MoEMode      cur_moe_mode_   = MoEMode::HYBRID_AVX2;
     uint32_t     cur_lfu_thresh_ = 2;
+    int          cur_coexec_max_ = 0;
     bool         profile_active_ = false;
     StageProfile prof_;
 
     DeviceTensor upload_tensor(const std::string& name, bool required = true);
     void lookup_token_embeddings(const std::vector<int32_t>& tokens, float* h_dst);
     void compute_ple_embeddings(const std::vector<int32_t>& tokens, int pos_start, float* h_dst);
-    void run_hc_mix(const float* d_res_hc, const DeviceTensor& w_norm,
+    void run_hc_mix(float* d_res_hc, const DeviceTensor& w_norm,
                     const DeviceTensor& w_down_inject, const DeviceTensor& w_down,
                     const DeviceTensor& w_inject, const DeviceTensor& w_up,
-                    float* d_cur_out, float* d_inject_out, int M);
+                    float* d_cur_out, float* d_inject_out, int M,
+                    const float* d_prev_block_out = nullptr,
+                    const float* d_prev_inject    = nullptr);
     void run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int M);
     void run_layer_full_attn(int il, const float* d_cur, float* d_out, int M, int pos_start);
     void run_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace);

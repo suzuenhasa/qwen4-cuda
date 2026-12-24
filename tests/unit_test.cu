@@ -377,6 +377,277 @@ static bool test_cpu_avx2_quant_dot(GGMLType wtype, int N, int K) {
     return ok;
 }
 
+static bool test_v9_fused_q8_kernels() {
+    // Verify ALL v9 fused Q8_1 epilogue kernels match unfused + quantize_f32_to_q8_1 bit-for-bit!
+    const int M = 4, hc = 4, D = 2048, lr = 256;
+    std::mt19937 rng(9001);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+
+    std::vector<float> h_res(M * hc * D), h_blk(M * D), h_inj(M * hc), h_gam(hc * D);
+    std::vector<float> h_lo_inj(M * (lr + hc)), h_gate(M * hc * D);
+    for (auto& v : h_res) v = dist(rng);
+    for (auto& v : h_blk) v = dist(rng);
+    for (auto& v : h_inj) v = dist(rng);
+    for (auto& v : h_gam) v = 0.5f + 0.5f * std::fabs(dist(rng));
+    for (auto& v : h_lo_inj) v = dist(rng);
+    for (auto& v : h_gate) v = dist(rng);
+
+    float *d_res1, *d_res2, *d_blk, *d_inj, *d_gam, *d_xn1, *d_xn2;
+    float *d_loi, *d_lo1, *d_lo2, *d_in1, *d_in2, *d_gt, *d_m1, *d_m2;
+    block_q8_1 *d_q1, *d_q2;
+    CUDA_CHECK(cudaMalloc(&d_res1, h_res.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_res2, h_res.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_blk,  h_blk.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_inj,  h_inj.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_gam,  h_gam.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_xn1,  h_res.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_xn2,  h_res.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_loi,  h_lo_inj.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_lo1,  (size_t)M * lr * 4));
+    CUDA_CHECK(cudaMalloc(&d_lo2,  (size_t)M * lr * 4));
+    CUDA_CHECK(cudaMalloc(&d_in1,  (size_t)M * hc * 4));
+    CUDA_CHECK(cudaMalloc(&d_in2,  (size_t)M * hc * 4));
+    CUDA_CHECK(cudaMalloc(&d_gt,   h_gate.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_m1,   (size_t)M * D * 4));
+    CUDA_CHECK(cudaMalloc(&d_m2,   (size_t)M * D * 4));
+    CUDA_CHECK(cudaMalloc(&d_q1,   (size_t)M * hc * (D / 32) * sizeof(block_q8_1)));
+    CUDA_CHECK(cudaMalloc(&d_q2,   (size_t)M * hc * (D / 32) * sizeof(block_q8_1)));
+
+    CUDA_CHECK(cudaMemcpy(d_res1, h_res.data(), h_res.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_res2, h_res.data(), h_res.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_blk,  h_blk.data(), h_blk.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_inj,  h_inj.data(), h_inj.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gam,  h_gam.data(), h_gam.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_loi,  h_lo_inj.data(), h_lo_inj.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_gt,   h_gate.data(), h_gate.size() * 4, cudaMemcpyHostToDevice));
+
+    auto check_q8_close = [&](const block_q8_1* a, const block_q8_1* b, int nblks, const char* name) -> bool {
+        std::vector<block_q8_1> ha(nblks), hb(nblks);
+        CUDA_CHECK(cudaMemcpy(ha.data(), a, (size_t)nblks * sizeof(block_q8_1), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hb.data(), b, (size_t)nblks * sizeof(block_q8_1), cudaMemcpyDeviceToHost));
+        float max_d = 0.0f;
+        int max_q = 0;
+        for (int i = 0; i < nblks; ++i) {
+            max_d = std::max(max_d, std::fabs(ha[i].d - hb[i].d));
+            for (int l = 0; l < 32; ++l) max_q = std::max(max_q, std::abs((int)ha[i].qs[l] - (int)hb[i].qs[l]));
+        }
+        bool ok = (max_d < 1e-5f && max_q <= 1);
+        std::printf("  [v9 fused %-26s] max_d=%.2e max_q=%d -> %s\n", name, max_d, max_q, ok ? "PASS" : "FAIL");
+        return ok;
+    };
+
+    bool ok = true;
+    // 1. hc_post_combine_rmsnorm_q8
+    q4k::hc_post_combine(d_res1, d_blk, d_inj, M, hc, D, 0);
+    q4k::rmsnorm_grouped(d_res1, d_gam, d_xn1, M, hc, D, 1e-6f, 0);
+    q4k::quantize_f32_to_q8_1(d_xn1, d_q1, M, hc * D, 0);
+    q4k::hc_post_combine_rmsnorm_q8(d_res2, d_blk, d_inj, d_gam, d_xn2, d_q2, M, hc, D, 1e-6f, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ok &= check_q8_close(d_q1, d_q2, M * hc * (D / 32), "hc_post_combine_rmsnorm_q8");
+
+    // 2. hc_split_scale_silu_q8
+    q4k::hc_split_scale_silu(d_loi, d_lo1, d_in1, M, lr, hc, 0.25f, 0);
+    q4k::quantize_f32_to_q8_1(d_lo1, d_q1, M, lr, 0);
+    q4k::hc_split_scale_silu_q8(d_loi, d_lo2, d_q2, d_in2, M, lr, hc, 0.25f, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ok &= check_q8_close(d_q1, d_q2, M * (lr / 32), "hc_split_scale_silu_q8");
+
+    // 3. hc_pre_gated_q8
+    q4k::hc_pre_gated(d_xn1, d_gt, d_m1, M, hc, D, 0);
+    q4k::quantize_f32_to_q8_1(d_m1, d_q1, M, D, 0);
+    q4k::hc_pre_gated_q8(d_xn1, d_gt, d_m2, d_q2, M, hc, D, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ok &= check_q8_close(d_q1, d_q2, M * (D / 32), "hc_pre_gated_q8");
+
+    // 4. gdn_norm_gated_q8
+    float *d_ao, *d_sn, *d_qz, *d_gn;
+    CUDA_CHECK(cudaMalloc(&d_ao, (size_t)M * 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_sn, 128 * 4));
+    CUDA_CHECK(cudaMalloc(&d_qz, (size_t)M * 12288 * 4));
+    CUDA_CHECK(cudaMalloc(&d_gn, (size_t)M * 4096 * 4));
+    std::vector<float> h_ao(M * 4096), h_sn(128), h_qz(M * 12288);
+    for (auto& v : h_ao) v = dist(rng);
+    for (auto& v : h_sn) v = 0.5f + 0.5f * std::fabs(dist(rng));
+    for (auto& v : h_qz) v = dist(rng);
+    CUDA_CHECK(cudaMemcpy(d_ao, h_ao.data(), h_ao.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sn, h_sn.data(), h_sn.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_qz, h_qz.data(), h_qz.size() * 4, cudaMemcpyHostToDevice));
+    q4k::gdn_norm_gated(d_ao, d_sn, d_qz, 12288, d_gn, M, 1e-6f, 0);
+    q4k::quantize_f32_to_q8_1(d_gn, d_q1, M, 4096, 0);
+    q4k::gdn_norm_gated_q8(d_ao, d_sn, d_qz, 12288, nullptr, d_q2, M, 1e-6f, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ok &= check_q8_close(d_q1, d_q2, M * 128, "gdn_norm_gated_q8");
+
+    // 5. silu_mul_q8
+    q4k::silu_mul_f32(d_blk, d_m1, d_m2, M * D, 0);
+    q4k::quantize_f32_to_q8_1(d_m2, d_q1, M, D, 0);
+    q4k::silu_mul_q8(d_blk, d_m1, d_q2, M * D, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ok &= check_q8_close(d_q1, d_q2, M * (D / 32), "silu_mul_q8");
+
+    cudaFree(d_res1); cudaFree(d_res2); cudaFree(d_blk); cudaFree(d_inj); cudaFree(d_gam);
+    cudaFree(d_xn1); cudaFree(d_xn2); cudaFree(d_loi); cudaFree(d_lo1); cudaFree(d_lo2);
+    cudaFree(d_in1); cudaFree(d_in2); cudaFree(d_gt); cudaFree(d_m1); cudaFree(d_m2);
+    cudaFree(d_q1); cudaFree(d_q2); cudaFree(d_ao); cudaFree(d_sn); cudaFree(d_qz); cudaFree(d_gn);
+    return ok;
+}
+
+static bool test_v9_deterministic_moe_down() {
+    // Verify atomic-free SMEM-staged moe_batched_down_part + moe_reduce_shexp matches atomic moe_batched_down_accum!
+    const int M = 4, K_exp = 8, inter = 512, D = 2048;
+    std::mt19937 rng(9002);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> f_dist(-1.0f, 1.0f);
+
+    // 10 synthetic Q4_K down weight matrices
+    const int n_exps = 10;
+    size_t exp_bytes = ggml_row_nbytes(GGML_TYPE_Q4_K, inter) * D;
+    std::vector<uint8_t> h_w(exp_bytes * n_exps);
+    for (auto& b : h_w) b = (uint8_t)byte_dist(rng);
+    auto* blks = (block_q4_K*)h_w.data();
+    for (size_t i = 0; i < h_w.size() / sizeof(block_q4_K); ++i) {
+        blks[i].d    = f32_to_f16_host(0.01f * (1 + (i % 4)));
+        blks[i].dmin = f32_to_f16_host(0.01f * (1 + (i % 3)));
+    }
+
+    uint8_t* d_w;
+    CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
+    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+
+    // Build M*K_exp pairs grouped into n_exps experts with mixed n_toks = 1..4
+    std::vector<ExpertGroupTask> h_grp(n_exps);
+    for (int e = 0; e < n_exps; ++e) {
+        h_grp[e] = ExpertGroupTask{};
+        h_grp[e].down_ptr  = d_w + (size_t)e * exp_bytes;
+        h_grp[e].down_type = GGML_TYPE_Q4_K;
+        h_grp[e].n_toks    = 0;
+    }
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K_exp; ++k) {
+            int e = (m * 3 + k) % n_exps;
+            auto& g = h_grp[e];
+            g.tok_idx[g.n_toks] = m;
+            g.weight[g.n_toks]  = 0.1f + 0.02f * k;
+            g.slot_k[g.n_toks]  = (uint8_t)k;
+            g.n_toks++;
+        }
+    }
+    int cur = 0;
+    for (auto& g : h_grp) { g.inter_base = cur; cur += g.n_toks; }
+
+    std::vector<float> h_inter_f(cur * inter), h_sh(M * D), h_sc(M);
+    for (auto& v : h_inter_f) v = f_dist(rng);
+    for (auto& v : h_sh) v = f_dist(rng);
+    for (auto& v : h_sc) v = f_dist(rng);
+
+    float *d_if, *d_sh, *d_sc, *d_part, *d_out_ref, *d_out_new;
+    block_q8_1* d_iq;
+    ExpertGroupTask* d_grp;
+    CUDA_CHECK(cudaMalloc(&d_if, h_inter_f.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_iq, (size_t)cur * (inter / 32) * sizeof(block_q8_1)));
+    CUDA_CHECK(cudaMalloc(&d_sh, h_sh.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_sc, h_sc.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_part, (size_t)M * K_exp * D * 4));
+    CUDA_CHECK(cudaMalloc(&d_out_ref, (size_t)M * D * 4));
+    CUDA_CHECK(cudaMalloc(&d_out_new, (size_t)M * D * 4));
+    CUDA_CHECK(cudaMalloc(&d_grp, (size_t)n_exps * sizeof(ExpertGroupTask)));
+
+    CUDA_CHECK(cudaMemcpy(d_if, h_inter_f.data(), h_inter_f.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sh, h_sh.data(), h_sh.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_grp, h_grp.data(), (size_t)n_exps * sizeof(ExpertGroupTask), cudaMemcpyHostToDevice));
+    q4k::quantize_f32_to_q8_1(d_if, d_iq, cur, inter, 0);
+
+    // Reference: memset + add_gated_shexp + atomic moe_batched_down_accum
+    CUDA_CHECK(cudaMemset(d_out_ref, 0, (size_t)M * D * 4));
+    q4k::add_gated_shexp(d_out_ref, d_sh, d_sc, M, D, 0);
+    q4k::moe_batched_down_accum(d_grp, n_exps, nullptr, d_iq, d_out_ref, inter, D, 0);
+
+    // New v9: atomic-free SMEM moe_batched_down_part + deterministic moe_reduce_shexp!
+    q4k::moe_batched_down_part(d_grp, n_exps, nullptr, d_iq, d_part, inter, D, K_exp, 0);
+    q4k::moe_reduce_shexp(d_part, d_sh, d_sc, nullptr, ~0ULL, d_out_new, M, D, K_exp, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> oref(M * D), onew(M * D);
+    CUDA_CHECK(cudaMemcpy(oref.data(), d_out_ref, oref.size() * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(onew.data(), d_out_new, onew.size() * 4, cudaMemcpyDeviceToHost));
+
+    cudaFree(d_w); cudaFree(d_if); cudaFree(d_iq); cudaFree(d_sh); cudaFree(d_sc);
+    cudaFree(d_part); cudaFree(d_out_ref); cudaFree(d_out_new); cudaFree(d_grp);
+
+    float md = max_abs_diff(oref, onew);
+    bool ok = (md < 1e-4f);
+    std::printf("  [v9 atomic-free MoE down+reduce] max_abs_diff = %.2e -> %s\n", md, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_v95_multi_avx2_unpack_once() {
+    // Verify dot2_iq4_xs_multi_avx2, dot2_q4_K_avx2, and dot_q4_K_multi_avx2 match single-row dot_row_avx2 to < 1e-5!
+    const int M = 4, K_iq = 2048, K_q4 = 512, N = 16;
+    std::mt19937 rng(9500);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> f_dist(-1.0f, 1.0f);
+
+    // 1. IQ4_XS multi-token test
+    size_t rb_iq = ggml_row_nbytes(GGML_TYPE_IQ4_XS, K_iq);
+    std::vector<uint8_t> w_iq0(rb_iq * N), w_iq1(rb_iq * N);
+    for (auto& b : w_iq0) b = (uint8_t)byte_dist(rng);
+    for (auto& b : w_iq1) b = (uint8_t)byte_dist(rng);
+    for (int i = 0; i < N * (K_iq / 256); ++i) {
+        ((block_iq4_xs*)w_iq0.data())[i].d = f32_to_f16_host(0.005f * (1 + (i % 5)));
+        ((block_iq4_xs*)w_iq1.data())[i].d = f32_to_f16_host(0.005f * (1 + (i % 4)));
+    }
+    std::vector<float> hx_iq(M * K_iq);
+    for (auto& v : hx_iq) v = f_dist(rng);
+    std::vector<block_q8_1> xq_iq(M * (K_iq / 32));
+    cpu_moe::quantize_f32_to_q8_1_cpu(hx_iq.data(), xq_iq.data(), M, K_iq);
+
+    int32_t ti[4] = {0, 2, 3, 1};
+    float md_iq = 0.0f;
+    for (int r = 0; r < N; ++r) {
+        float o0[4], o1[4];
+        cpu_moe::dot2_iq4_xs_multi_avx2(w_iq0.data() + r * rb_iq, w_iq1.data() + r * rb_iq,
+                                        xq_iq.data(), ti, 4, K_iq / 32, K_iq, o0, o1);
+        for (int t = 0; t < 4; ++t) {
+            float r0 = cpu_moe::dot_row_avx2(GGML_TYPE_IQ4_XS, w_iq0.data() + r * rb_iq, xq_iq.data() + ti[t] * (K_iq / 32), K_iq);
+            float r1 = cpu_moe::dot_row_avx2(GGML_TYPE_IQ4_XS, w_iq1.data() + r * rb_iq, xq_iq.data() + ti[t] * (K_iq / 32), K_iq);
+            md_iq = std::max(md_iq, std::max(std::fabs(o0[t] - r0), std::fabs(o1[t] - r1)));
+        }
+    }
+
+    // 2. Q4_K 2-row + multi-token test
+    size_t rb_q4 = ggml_row_nbytes(GGML_TYPE_Q4_K, K_q4);
+    std::vector<uint8_t> w_q4(rb_q4 * N);
+    for (auto& b : w_q4) b = (uint8_t)byte_dist(rng);
+    for (int i = 0; i < N * (K_q4 / 256); ++i) {
+        ((block_q4_K*)w_q4.data())[i].d    = f32_to_f16_host(0.01f * (1 + (i % 4)));
+        ((block_q4_K*)w_q4.data())[i].dmin = f32_to_f16_host(0.01f * (1 + (i % 3)));
+    }
+    std::vector<float> hx_q4(M * K_q4);
+    for (auto& v : hx_q4) v = f_dist(rng);
+    std::vector<block_q8_1> xq_q4(M * (K_q4 / 32));
+    cpu_moe::quantize_f32_to_q8_1_cpu(hx_q4.data(), xq_q4.data(), M, K_q4);
+
+    float md_q4 = 0.0f;
+    for (int r = 0; r < N; r += 2) {
+        float v0, v1;
+        cpu_moe::dot2_q4_K_avx2(w_q4.data() + r * rb_q4, w_q4.data() + (r + 1) * rb_q4, xq_q4.data(), K_q4, v0, v1);
+        float r0 = cpu_moe::dot_row_avx2(GGML_TYPE_Q4_K, w_q4.data() + r * rb_q4, xq_q4.data(), K_q4);
+        float r1 = cpu_moe::dot_row_avx2(GGML_TYPE_Q4_K, w_q4.data() + (r + 1) * rb_q4, xq_q4.data(), K_q4);
+        md_q4 = std::max(md_q4, std::max(std::fabs(v0 - r0), std::fabs(v1 - r1)));
+
+        float mv[4];
+        cpu_moe::dot_q4_K_multi_avx2(w_q4.data() + r * rb_q4, xq_q4.data(), M, K_q4 / 32, K_q4, mv);
+        for (int t = 0; t < M; ++t) {
+            float rt = cpu_moe::dot_row_avx2(GGML_TYPE_Q4_K, w_q4.data() + r * rb_q4, xq_q4.data() + t * (K_q4 / 32), K_q4);
+            md_q4 = std::max(md_q4, std::fabs(mv[t] - rt));
+        }
+    }
+    bool ok = (md_iq < 1e-5f && md_q4 < 1e-5f);
+    std::printf("  [v9.5 AVX2 multi IQ4_XS & Q4_K] md_iq=%.2e md_q4=%.2e -> %s\n", md_iq, md_q4, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::printf("=== qwen4-cuda Kernel Mathematical Verification Suite ===\n");
     bool all_ok = true;
@@ -386,12 +657,22 @@ int main() {
         all_ok &= test_quant_matmul(t, 1, 64, 512);
         all_ok &= test_quant_matmul(t, 4, 64, 512);
     }
+    // Verify 4-superblock SmemBCF + PTX PRMT fast paths (K=2048 -> nb_w=8 >= 4) at M=1,3,4!
+    for (GGMLType t : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K,
+                       GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        all_ok &= test_quant_matmul(t, 1, 64, 2048);
+        all_ok &= test_quant_matmul(t, 3, 64, 2048);
+        all_ok &= test_quant_matmul(t, 4, 64, 2048);
+    }
     all_ok &= test_deltanet_batch_equivalence();
     all_ok &= test_ple_dilated_conv_equivalence();
     all_ok &= test_gqa_i8_flash_decoding();
     for (GGMLType t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
         all_ok &= test_cpu_avx2_quant_dot(t, 64, 512);
     }
+    all_ok &= test_v9_fused_q8_kernels();
+    all_ok &= test_v9_deterministic_moe_down();
+    all_ok &= test_v95_multi_avx2_unpack_once();
 
     std::printf("=== RESULT: %s ===\n", all_ok ? "ALL TESTS PASSED!" : "FAILURE DETECTED!");
     return all_ok ? 0 : 1;

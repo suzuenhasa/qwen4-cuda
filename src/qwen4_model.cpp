@@ -28,6 +28,22 @@ static size_t get_available_ram_bytes() {
     return 8ULL << 30;
 }
 
+// On WSL2 WDDM, cudaMemGetInfo() can ignore VRAM used by Windows Desktop/DWM (~300-1000 MiB),
+// causing silent WDDM VRAM->RAM paging if we over-allocate! Query nvidia-smi once at startup
+// to get TRUE physical free GDDR6 across both Windows + WSL2.
+static size_t get_true_physical_free_vram_bytes(size_t cuda_free_bytes) {
+    FILE* fp = popen("nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null", "r");
+    if (!fp) return cuda_free_bytes;
+    unsigned long long free_mib = 0;
+    if (std::fscanf(fp, "%llu", &free_mib) == 1 && free_mib > 256) {
+        pclose(fp);
+        size_t smi_bytes = (size_t)free_mib << 20;
+        return std::min(cuda_free_bytes, smi_bytes);
+    }
+    pclose(fp);
+    return cuda_free_bytes;
+}
+
 static std::string blk_name(int il, const char* suffix) {
     char buf[128];
     std::snprintf(buf, sizeof(buf), "blk.%d.%s", il, suffix);
@@ -97,9 +113,10 @@ static int32_t sample_logits_host(const float* logits, int V, float temp, int to
 } // namespace
 
 Qwen4Model::~Qwen4Model() {
-    if (compute_stream_) cudaStreamDestroy(compute_stream_);
-    if (copy_stream_)    cudaStreamDestroy(copy_stream_);
-    if (dma_done_event_) cudaEventDestroy(dma_done_event_);
+    if (compute_stream_)  cudaStreamDestroy(compute_stream_);
+    if (copy_stream_)     cudaStreamDestroy(copy_stream_);
+    if (dma_done_event_)  cudaEventDestroy(dma_done_event_);
+    if (router_ready_ev_) cudaEventDestroy(router_ready_ev_);
     for (void* p : gpu_allocs_) cudaFree(p);
     if (h_embd_pin_)    cudaFreeHost(h_embd_pin_);
     if (h_ple_pin_)     cudaFreeHost(h_ple_pin_);
@@ -153,7 +170,8 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
                       size_t vram_cache_mb,
                       size_t ram_cache_mb,
                       bool load_mtp,
-                      const std::string& dflash_gguf_path) {
+                      const std::string& dflash_gguf_path,
+                      int n_workers) {
     double t0 = now_ms();
     max_ctx_ = max_ctx;
     if (!dflash_gguf_path.empty()) load_mtp = false; // DFlash2 replaces built-in MTP Layer 40 (saves 178 MiB VRAM!)
@@ -281,6 +299,7 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     CUDA_CHECK(cudaStreamCreate(&compute_stream_));
     CUDA_CHECK(cudaStreamCreate(&copy_stream_));
     CUDA_CHECK(cudaEventCreateWithFlags(&dma_done_event_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&router_ready_ev_, cudaEventDisableTiming));
 
     // Upload always-active global weights (output HC + LM head)
     hc_head_norm_ = upload_tensor("output_hc_norm.weight");
@@ -479,6 +498,7 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     alloc_gpu(d_sh_scalar_,    (size_t)MAX_BATCH);
     alloc_gpu(d_x_q8_,         (size_t)MAX_BATCH * (cfg_.hc_dim / 32));
     alloc_gpu(d_moe_inter_q8_, (size_t)MAX_BATCH * cfg_.n_experts_used * (cfg_.moe_inter / 32));
+    alloc_gpu(d_moe_part_,     (size_t)MAX_BATCH * cfg_.n_experts_used * cfg_.hidden_size);
     alloc_gpu(d_hit_groups_,   (size_t)MAX_BATCH * cfg_.n_experts_used);
     alloc_gpu(d_miss_groups_,  (size_t)MAX_BATCH * cfg_.n_experts_used);
     alloc_gpu(d_n_groups_,     1);
@@ -501,24 +521,26 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     CUDA_CHECK(cudaHostAlloc(&h_cpu_out_pin_, (size_t)MAX_BATCH * cfg_.hidden_size * sizeof(float), cudaHostAllocDefault));
     h_x_q8_cpu_ = (block_q8_1*)std::malloc((size_t)MAX_BATCH * (cfg_.hidden_size / 32) * sizeof(block_q8_1));
 
-    // Query free VRAM after backbone + KV/DeltaNet state allocation, auto-size Tier-1 GPU LRU Cache!
-    size_t vram_free = 0, vram_total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&vram_free, &vram_total));
-    const size_t safety_vram = 500ULL << 20; // 500 MiB WSL2 WDDM safety headroom
+    // Query TRUE physical free VRAM (accounting for Windows WDDM desktop usage on WSL2!)
+    size_t vram_free_cuda = 0, vram_total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&vram_free_cuda, &vram_total));
+    size_t vram_free = get_true_physical_free_vram_bytes(vram_free_cuda);
+    const size_t safety_vram = 300ULL << 20; // 300 MiB safety margin for CUDA Graphs + WDDM -> ZERO silent PCIe paging!
     size_t vram_budget = (vram_cache_mb > 0)
         ? (vram_cache_mb << 20)
         : (vram_free > safety_vram ? (vram_free - safety_vram) : (512ULL << 20));
 
     size_t avail_ram = get_available_ram_bytes();
-    const size_t safety_ram = 2560ULL << 20; // 2.5 GiB host RAM headroom
+    const size_t safety_ram = 6200ULL << 20; // ~6.0 GiB headroom -> keeps Tier-2 RAM + 0.91 GiB pinned + Engram 100% swap-free!
     size_t ram_budget = (ram_cache_mb > 0)
         ? (ram_cache_mb << 20)
         : (avail_ram > safety_ram ? (avail_ram - safety_ram) : 0);
 
-    std::printf("[qwen4] Backbone+State VRAM used: %.2f GiB / %.2f GiB | Free before LRU: %.2f GiB | Avail RAM: %.2f GiB\n",
-                (vram_total - vram_free) / (1024.0 * 1024.0 * 1024.0),
+    std::printf("[qwen4] Backbone+State VRAM used: %.2f GiB / %.2f GiB | Free before LRU: %.2f GiB (CUDA: %.2f GiB) | Avail RAM: %.2f GiB\n",
+                (vram_total - vram_free_cuda) / (1024.0 * 1024.0 * 1024.0),
                 vram_total / (1024.0 * 1024.0 * 1024.0),
                 vram_free / (1024.0 * 1024.0 * 1024.0),
+                vram_free_cuda / (1024.0 * 1024.0 * 1024.0),
                 avail_ram / (1024.0 * 1024.0 * 1024.0));
     std::fflush(stdout);
 
@@ -537,7 +559,7 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
         }
     }
 
-    if (!expert_cache_.init(gguf_, trunk_srcs, cfg_.n_experts, vram_budget, ram_budget)) {
+    if (!expert_cache_.init(gguf_, trunk_srcs, cfg_.n_experts, vram_budget, ram_budget, n_workers)) {
         return false;
     }
 
@@ -627,34 +649,39 @@ void Qwen4Model::compute_ple_embeddings(const std::vector<int32_t>& tokens, int 
     }
 }
 
-void Qwen4Model::run_hc_mix(const float* d_res_hc, const DeviceTensor& w_norm,
+void Qwen4Model::run_hc_mix(float* d_res_hc, const DeviceTensor& w_norm,
                             const DeviceTensor& w_down_inject, const DeviceTensor& w_down,
                             const DeviceTensor& w_inject, const DeviceTensor& w_up,
-                            float* d_cur_out, float* d_inject_out, int M) {
+                            float* d_cur_out, float* d_inject_out, int M,
+                            const float* d_prev_block_out,
+                            const float* d_prev_inject) {
     float inv_hc = 1.0f / (float)cfg_.hc_count;
-    // 1. Grouped RMSNorm over [M, hc, D]
-    q4k::rmsnorm_grouped(d_res_hc, (const float*)w_norm.ptr, d_xn_,
-                         M, cfg_.hc_count, cfg_.hidden_size, cfg_.rms_eps, compute_stream_);
-    // Quantize xn [M, 8192] once for down_inject / down / inject
-    q4k::quantize_f32_to_q8_1(d_xn_, d_x_q8_, M, cfg_.hc_dim, compute_stream_);
+    // 1. Fused (optional HC post-combine) + Grouped RMSNorm + inline Q8_1 quantization!
+    if (d_prev_block_out != nullptr && d_prev_inject != nullptr) {
+        q4k::hc_post_combine_rmsnorm_q8(d_res_hc, d_prev_block_out, d_prev_inject,
+                                        (const float*)w_norm.ptr, d_xn_, d_x_q8_,
+                                        M, cfg_.hc_count, cfg_.hidden_size, cfg_.rms_eps, compute_stream_);
+    } else {
+        q4k::rmsnorm_grouped_q8(d_res_hc, (const float*)w_norm.ptr, d_xn_, d_x_q8_,
+                                M, cfg_.hc_count, cfg_.hidden_size, cfg_.rms_eps, compute_stream_);
+    }
 
     if (w_down_inject.ptr && d_inject_out != nullptr) {
         q4k::linear_forward(w_down_inject, d_xn_, d_x_q8_, d_lo_inj_, M, compute_stream_);
-        q4k::hc_split_scale_silu(d_lo_inj_, d_lo_, d_inject_out,
-                                 M, cfg_.hc_low_rank, cfg_.hc_count, inv_hc, compute_stream_);
+        // Fused split + scale + SiLU + inline Q8_1 quantization of d_lo_!
+        q4k::hc_split_scale_silu_q8(d_lo_inj_, d_lo_, d_x_q8_, d_inject_out,
+                                    M, cfg_.hc_low_rank, cfg_.hc_count, inv_hc, compute_stream_);
+        q4k::linear_forward(w_up, d_lo_, d_x_q8_, d_gate_hc_, M, compute_stream_);
     } else {
         q4k::linear_forward(w_down, d_xn_, d_x_q8_, d_lo_, M, compute_stream_);
         q4k::scale_silu_inplace(d_lo_, M * cfg_.hc_low_rank, inv_hc, compute_stream_);
         if (w_inject.ptr && d_inject_out != nullptr) {
             q4k::linear_forward(w_inject, d_xn_, d_x_q8_, d_inject_out, M, compute_stream_);
-            // scale inject by 1/hc using a tiny inplace pass if separate tensor exists
-            // (UD-IQ4_XS always uses merged w_down_inject!)
         }
+        q4k::linear_forward_auto(w_up, d_lo_, d_x_q8_, d_gate_hc_, M, compute_stream_);
     }
-    // 2. gate = w_up(lo) [M, 8192]
-    q4k::linear_forward_auto(w_up, d_lo_, d_x_q8_, d_gate_hc_, M, compute_stream_);
-    // 3. Fused sigmoid-gated 4-stream mean collapse -> d_cur_out [M, 2048]
-    q4k::hc_pre_gated(d_xn_, d_gate_hc_, d_cur_out, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
+    // 3. Fused sigmoid-gated 4-stream mean collapse + inline Q8_1 -> BOTH d_cur_out AND d_x_q8_ ready!
+    q4k::hc_pre_gated_q8(d_xn_, d_gate_hc_, d_cur_out, d_x_q8_, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
 }
 
 void Qwen4Model::run_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace) {
@@ -663,13 +690,10 @@ void Qwen4Model::run_layer_delta_net(int il, const float* d_cur, float* d_out, i
     float* ssm_state  = d_gdn_state_      + (size_t)ridx * 32 * 128 * 128;
     float* conv_state = d_gdn_conv_state_ + (size_t)ridx * 3 * 8192;
 
-    // Quantize d_cur [M, 2048] ONCE and share across qkv_gate AND beta_alpha!
-    q4k::quantize_f32_to_q8_1(d_cur, d_x_q8_, M, cfg_.hidden_size, compute_stream_);
-
+    // d_x_q8_ is ALREADY quantized inline by hc_pre_gated_q8!
     if (L.wqkv_z.ptr) {
         q4k::linear_forward(L.wqkv_z, d_cur, d_x_q8_, d_qkvz_, M, compute_stream_);
     } else {
-        // Fallback if unmerged
         q4k::linear_forward(L.wqkv, d_cur, d_x_q8_, d_conv_out_, M, compute_stream_);
     }
 
@@ -707,12 +731,13 @@ void Qwen4Model::run_layer_delta_net(int il, const float* d_cur, float* d_out, i
     q4k::gdn_recurrent_step(d_gdn_q_, d_gdn_k_, d_conv_out_, d_gdn_gate_, d_gdn_beta_,
                             ssm_state, d_gdn_out_, M, compute_stream_);
 
-    // RMSNorm(attn_out, ssm_norm) * sigmoid(z)
-    q4k::gdn_norm_gated(d_gdn_out_, (const float*)L.ssm_norm.ptr, d_qkvz_, 12288,
-                        d_gdn_normed_, M, cfg_.rms_eps, compute_stream_);
+    // Fused RMSNorm(attn_out, ssm_norm) * sigmoid(z) + inline Q8_1 (zero d_gdn_normed_ round-trip!)
+    bool ssm_out_fp = (L.ssm_out.type == GGML_TYPE_F32 || L.ssm_out.type == GGML_TYPE_F16 || L.ssm_out.type == GGML_TYPE_BF16);
+    q4k::gdn_norm_gated_q8(d_gdn_out_, (const float*)L.ssm_norm.ptr, d_qkvz_, 12288,
+                           ssm_out_fp ? d_gdn_normed_ : nullptr, d_x_q8_, M, cfg_.rms_eps, compute_stream_);
 
     // Output projection [4096 -> 2048]
-    q4k::linear_forward_auto(L.ssm_out, d_gdn_normed_, d_x_q8_, d_out, M, compute_stream_);
+    q4k::linear_forward(L.ssm_out, d_gdn_normed_, d_x_q8_, d_out, M, compute_stream_);
 }
 
 void Qwen4Model::run_layer_full_attn(int il, const float* d_cur, float* d_out, int M, int pos_start) {
@@ -725,8 +750,7 @@ void Qwen4Model::run_layer_full_attn(int il, const float* d_cur, float* d_out, i
     int8_t* v_cache = d_v_cache_i8_ + (size_t)fidx * kv_layer_stride;
     half*   v_scale = d_v_scale_    + (size_t)fidx * scale_layer_stride;
 
-    // Quantize d_cur ONCE for Q, K, V projections!
-    q4k::quantize_f32_to_q8_1(d_cur, d_x_q8_, M, cfg_.hidden_size, compute_stream_);
+    // d_x_q8_ is ALREADY quantized inline by hc_pre_gated_q8!
 
     // QSA Indexer update (always keep pooled indexer keys up to date; select blocks when seq_len > indexer_budget)
     int32_t* sel_ptr = nullptr;
@@ -790,7 +814,7 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
 
     // -----------------------------------------------------------------
     // FAST PATH: 100% ALL-IN-VRAM ZERO-SYNC GPU DISPATCH (--vram-only)!
-    // Zero CPU syncs, zero PCIe transfers, pure 448 GB/s RTX 2070 GDDR6!
+    // Zero CPU syncs, zero PCIe transfers, ZERO atomicAdd, pure 448 GB/s GDDR6!
     // -----------------------------------------------------------------
     if (cur_moe_mode_ == MoEMode::VRAM_ONLY && ecache.is_vram_only()) {
         q4k::linear_forward(L.ffn_gate_inp, d_cur, nullptr, d_router_log_, M, compute_stream_);
@@ -798,21 +822,16 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
                              ecache.d_vram_mask(cache_layer),
                              M, cfg_.n_experts, cfg_.n_experts_used, compute_stream_);
 
-        q4k::quantize_f32_to_q8_1(d_cur, d_x_q8_, M, cfg_.hidden_size, compute_stream_);
-        CUDA_CHECK(cudaMemsetAsync(d_out, 0, (size_t)M * cfg_.hidden_size * sizeof(float), compute_stream_));
-
-        // Shared Expert
+        // Shared Expert (d_x_q8_ is ALREADY quantized inline by hc_pre_gated_q8!)
         q4k::linear_forward(L.ffn_gate_shexp, d_cur, d_x_q8_, d_sh_gate_, M, compute_stream_);
         q4k::linear_forward(L.ffn_up_shexp,   d_cur, d_x_q8_, d_sh_up_,   M, compute_stream_);
-        q4k::silu_mul_f32(d_sh_gate_, d_sh_up_, d_sh_act_, M * cfg_.shexp_inter, compute_stream_);
-        q4k::quantize_f32_to_q8_1(d_sh_act_, d_moe_inter_q8_, M, cfg_.shexp_inter, compute_stream_);
+        q4k::silu_mul_q8(d_sh_gate_, d_sh_up_, d_moe_inter_q8_, M * cfg_.shexp_inter, compute_stream_);
         q4k::linear_forward(L.ffn_down_shexp, d_sh_act_, d_moe_inter_q8_, d_sh_out_, M, compute_stream_);
         DeviceTensor sh_g_w = L.ffn_gate_inp_shexp;
         sh_g_w.ne1 = 1;
         q4k::linear_forward(sh_g_w, d_cur, nullptr, d_sh_scalar_, M, compute_stream_);
-        q4k::add_gated_shexp(d_out, d_sh_out_, d_sh_scalar_, M, cfg_.hidden_size, compute_stream_);
 
-        // Build unique expert groups ENTIRELY ON GPU (0 CPU sync!) and execute in 2 launches!
+        // Build unique expert groups ENTIRELY ON GPU (0 CPU sync!) and execute atomics-free!
         const auto& lsrc = ecache.layer_src(cache_layer);
         q4k::moe_build_vram_groups_gpu(
             d_topk_ids_, d_topk_w_,
@@ -824,8 +843,10 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
         int max_g = M * cfg_.n_experts_used;
         q4k::moe_batched_gate_up_silu_q8(d_hit_groups_, max_g, d_n_groups_, d_x_q8_, d_moe_inter_q8_,
                                          cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
-        q4k::moe_batched_down_accum(d_hit_groups_, max_g, d_n_groups_, d_moe_inter_q8_, d_out,
-                                    cfg_.moe_inter, cfg_.hidden_size, compute_stream_);
+        q4k::moe_batched_down_part(d_hit_groups_, max_g, d_n_groups_, d_moe_inter_q8_, d_moe_part_,
+                                   cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
+        q4k::moe_reduce_shexp(d_moe_part_, d_sh_out_, d_sh_scalar_, nullptr, ~0ULL,
+                              d_out, M, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
         if (profile_active_) {
             CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
             prof_.moe_hit_ms += (now_ms() - tp0);
@@ -834,51 +855,47 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
     }
 
     // -----------------------------------------------------------------
-    // FULL 256-EXPERT LOSSLESS PATH (HYBRID_AVX2 or STREAMING_PCIE)
+    // FULL 256-EXPERT LOSSLESS PATH (HYBRID_AVX2 or STREAMING_PCIE [+ Zero-Bubble Co-Exec!])
     // -----------------------------------------------------------------
-    // 1. Router logits [M, 256] (F32) + top-8 softmax
+    // 1. Router logits [M, 256] (F32) + top-8 softmax + tiny async D2H
     q4k::linear_forward(L.ffn_gate_inp, d_cur, nullptr, d_router_log_, M, compute_stream_);
     q4k::moe_router_topk(d_router_log_, d_topk_ids_, d_topk_w_, nullptr, M, cfg_.n_experts, cfg_.n_experts_used, compute_stream_);
 
-    // Copy tiny top-8 indices/weights (+ 8 KB/tok d_cur if Hybrid AVX2!) to pinned host memory
     int n_total = M * cfg_.n_experts_used;
     CUDA_CHECK(cudaMemcpyAsync(h_topk_ids_, d_topk_ids_, (size_t)n_total * sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
     CUDA_CHECK(cudaMemcpyAsync(h_topk_w_,   d_topk_w_,   (size_t)n_total * sizeof(float),   cudaMemcpyDeviceToHost, compute_stream_));
-    if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
+    bool need_cpu_act = (cur_moe_mode_ == MoEMode::HYBRID_AVX2 || cur_coexec_max_ != 0);
+    if (need_cpu_act) {
         CUDA_CHECK(cudaMemcpyAsync(h_cur_pin_, d_cur, (size_t)M * cfg_.hidden_size * sizeof(float),
                                    cudaMemcpyDeviceToHost, compute_stream_));
     }
+    // Record event RIGHT AFTER router D2H (BEFORE Shared Expert!) so GPU crunches Shared Expert while CPU syncs & plans!
+    CUDA_CHECK(cudaEventRecord(router_ready_ev_, compute_stream_));
 
-    // While router D2H is finishing, quantize d_cur [M, 2048] -> Q8_1 (shared expert + GPU hit experts)
-    q4k::quantize_f32_to_q8_1(d_cur, d_x_q8_, M, cfg_.hidden_size, compute_stream_);
-    CUDA_CHECK(cudaMemsetAsync(d_out, 0, (size_t)M * cfg_.hidden_size * sizeof(float), compute_stream_));
-
-    // Sync to read router indices on CPU
-    CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
-    double tp1 = profile_active_ ? now_ms() : 0.0;
-    if (profile_active_) prof_.moe_route_ms += (tp1 - tp0);
-
-    // 2. Plan GPU hits vs misses
-    if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
-        ecache.plan_batch_hybrid(cache_layer, h_topk_ids_, h_topk_w_, M, cfg_.n_experts_used,
-                                 cur_lfu_thresh_, resolved_batch_);
-    } else {
-        ecache.plan_batch(cache_layer, h_topk_ids_, h_topk_w_, M, cfg_.n_experts_used, resolved_batch_);
-    }
-
-    // 3. OVERLAP LAUNCH ON compute_stream IMMEDIATELY:
-    //    (a) Shared Expert
+    // 2. IMMEDIATELY launch ALL Shared Expert kernels on compute_stream (d_x_q8_ ALREADY quantized, zero memset!)
     q4k::linear_forward(L.ffn_gate_shexp, d_cur, d_x_q8_, d_sh_gate_, M, compute_stream_);
     q4k::linear_forward(L.ffn_up_shexp,   d_cur, d_x_q8_, d_sh_up_,   M, compute_stream_);
-    q4k::silu_mul_f32(d_sh_gate_, d_sh_up_, d_sh_act_, M * cfg_.shexp_inter, compute_stream_);
-    q4k::quantize_f32_to_q8_1(d_sh_act_, d_moe_inter_q8_, M, cfg_.shexp_inter, compute_stream_);
+    q4k::silu_mul_q8(d_sh_gate_, d_sh_up_, d_moe_inter_q8_, M * cfg_.shexp_inter, compute_stream_);
     q4k::linear_forward(L.ffn_down_shexp, d_sh_act_, d_moe_inter_q8_, d_sh_out_, M, compute_stream_);
     DeviceTensor sh_g_w = L.ffn_gate_inp_shexp;
     sh_g_w.ne1 = 1;
     q4k::linear_forward(sh_g_w, d_cur, nullptr, d_sh_scalar_, M, compute_stream_);
-    q4k::add_gated_shexp(d_out, d_sh_out_, d_sh_scalar_, M, cfg_.hidden_size, compute_stream_);
 
-    //    (b) ALL GPU-resident HIT expert groups on compute_stream (448 GB/s GDDR6!)
+    // 3. Sync ONLY on router_ready_ev_ (returns while GPU is busy executing Shared Expert!)
+    CUDA_CHECK(cudaEventSynchronize(router_ready_ev_));
+    double tp1 = profile_active_ ? now_ms() : 0.0;
+    if (profile_active_) prof_.moe_route_ms += (tp1 - tp0);
+
+    // 4. Plan GPU hits vs misses (Aging-LFU + Cold Scratch Bypass + Adaptive Dual-Pipe AVX2 Co-Exec!)
+    if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
+        ecache.plan_batch_hybrid(cache_layer, h_topk_ids_, h_topk_w_, M, cfg_.n_experts_used,
+                                 cur_lfu_thresh_, resolved_batch_);
+    } else {
+        ecache.plan_batch(cache_layer, h_topk_ids_, h_topk_w_, M, cfg_.n_experts_used,
+                          resolved_batch_, cur_coexec_max_);
+    }
+
+    // 5. Launch ALL GPU-resident HIT expert groups on compute_stream (448 GB/s GDDR6, ZERO atomicAdd!)
     int n_hits = (int)resolved_batch_.hit_groups.size();
     if (n_hits > 0) {
         std::memcpy(h_hit_groups_, resolved_batch_.hit_groups.data(), (size_t)n_hits * sizeof(ExpertGroupTask));
@@ -886,8 +903,8 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
                                    cudaMemcpyHostToDevice, compute_stream_));
         q4k::moe_batched_gate_up_silu_q8(d_hit_groups_, n_hits, nullptr, d_x_q8_, d_moe_inter_q8_,
                                          cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
-        q4k::moe_batched_down_accum(d_hit_groups_, n_hits, nullptr, d_moe_inter_q8_, d_out,
-                                    cfg_.moe_inter, cfg_.hidden_size, compute_stream_);
+        q4k::moe_batched_down_part(d_hit_groups_, n_hits, nullptr, d_moe_inter_q8_, d_moe_part_,
+                                   cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
     }
     if (profile_active_) {
         CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
@@ -896,9 +913,10 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
         tp1 = tp2;
     }
 
-    // 4. SIMULTANEOUSLY ON CPU (overlapped with GPU Shared + Hit Experts!):
+    // 6. SIMULTANEOUSLY ON CPU + copy_stream (100% overlapped with GPU Shared + Hit + Miss Experts!):
     if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
-        if (!resolved_batch_.cpu_groups.empty()) {
+        bool has_cpu = !resolved_batch_.cpu_groups.empty();
+        if (has_cpu) {
             std::memset(h_cpu_out_pin_, 0, (size_t)M * cfg_.hidden_size * sizeof(float));
             cpu_moe::quantize_f32_to_q8_1_cpu(h_cur_pin_, h_x_q8_cpu_, M, cfg_.hidden_size);
             ecache.execute_cpu_misses_avx2(
@@ -908,34 +926,96 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
             double tp3 = profile_active_ ? now_ms() : 0.0;
             if (profile_active_) prof_.moe_fetch_ms += (tp3 - tp1);
 
-            // Upload ONLY M x 8 KB over PCIe (200x less than 1.62 MiB/expert!) and add to d_out!
-            // Use synchronous H2D for this tiny 8-32 KB buffer so next layer's memset(h_cpu_out_pin_) never races!
-            CUDA_CHECK(cudaMemcpy(d_cpu_out_, h_cpu_out_pin_, (size_t)M * cfg_.hidden_size * sizeof(float),
-                                  cudaMemcpyHostToDevice));
-            q4k::add_f32_inplace(d_out, d_cpu_out_, M * cfg_.hidden_size, compute_stream_);
+            CUDA_CHECK(cudaMemcpyAsync(d_cpu_out_, h_cpu_out_pin_, (size_t)M * cfg_.hidden_size * sizeof(float),
+                                       cudaMemcpyHostToDevice, compute_stream_));
+            q4k::moe_reduce_shexp(d_moe_part_, d_sh_out_, d_sh_scalar_, d_cpu_out_,
+                                  resolved_batch_.gpu_slot_mask, d_out, M, cfg_.hidden_size,
+                                  cfg_.n_experts_used, compute_stream_);
             if (profile_active_) {
                 CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
                 prof_.moe_wait_ms += (now_ms() - tp3);
             }
+        } else {
+            q4k::moe_reduce_shexp(d_moe_part_, d_sh_out_, d_sh_scalar_, nullptr,
+                                  resolved_batch_.gpu_slot_mask, d_out, M, cfg_.hidden_size,
+                                  cfg_.n_experts_used, compute_stream_);
         }
-    } else if (!resolved_batch_.fetches.empty()) {
-        ecache.execute_prefetch(resolved_batch_, copy_stream_, dma_done_event_);
-        double tp3 = profile_active_ ? now_ms() : 0.0;
-        if (profile_active_) prof_.moe_fetch_ms += (tp3 - tp1);
+    } else {
+        // Streaming PCIe + ZERO-BUBBLE Simultaneous Dual-Pipe Ryzen AVX2 Co-Execution!
+        bool has_fetches = !resolved_batch_.fetches.empty();
+        bool has_cpu     = !resolved_batch_.cpu_groups.empty();
 
-        CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, dma_done_event_, 0));
+        if (has_cpu) {
+            std::memset(h_cpu_out_pin_, 0, (size_t)M * cfg_.hidden_size * sizeof(float));
+            // Quantize ONLY the unique tok_idx tokens actually referenced by cpu_groups!
+            uint8_t qdone[8] = {};
+            for (const auto& cg : resolved_batch_.cpu_groups) {
+                int t = cg.tok_idx[0];
+                if (!qdone[t]) {
+                    qdone[t] = 1;
+                    cpu_moe::quantize_f32_to_q8_1_cpu(
+                        h_cur_pin_ + (size_t)t * cfg_.hidden_size,
+                        h_x_q8_cpu_ + (size_t)t * (cfg_.hidden_size / 32),
+                        1, cfg_.hidden_size);
+                }
+            }
+            // Start DMA staging + CPU Phase-1; returns in ~0.08 ms right after dma_done_event is recorded!
+            ecache.start_prefetch_and_coexec_p1(
+                resolved_batch_, h_x_q8_cpu_, cfg_.hidden_size, cfg_.moe_inter,
+                copy_stream_, dma_done_event_);
 
-        int n_misses = (int)resolved_batch_.miss_groups.size();
-        std::memcpy(h_miss_groups_, resolved_batch_.miss_groups.data(), (size_t)n_misses * sizeof(ExpertGroupTask));
-        CUDA_CHECK(cudaMemcpyAsync(d_miss_groups_, h_miss_groups_, (size_t)n_misses * sizeof(ExpertGroupTask),
-                                   cudaMemcpyHostToDevice, compute_stream_));
-        q4k::moe_batched_gate_up_silu_q8(d_miss_groups_, n_misses, nullptr, d_x_q8_, d_moe_inter_q8_,
-                                         cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
-        q4k::moe_batched_down_accum(d_miss_groups_, n_misses, nullptr, d_moe_inter_q8_, d_out,
-                                    cfg_.moe_inter, cfg_.hidden_size, compute_stream_);
-        if (profile_active_) {
-            CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
-            prof_.moe_wait_ms += (now_ms() - tp3);
+            // IMMEDIATELY enqueue GPU miss_groups on compute_stream BEFORE CPU P1/P2 finish -> ZERO GPU BUBBLE!
+            if (has_fetches) {
+                CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, dma_done_event_, 0));
+                int n_misses = (int)resolved_batch_.miss_groups.size();
+                std::memcpy(h_miss_groups_, resolved_batch_.miss_groups.data(), (size_t)n_misses * sizeof(ExpertGroupTask));
+                CUDA_CHECK(cudaMemcpyAsync(d_miss_groups_, h_miss_groups_, (size_t)n_misses * sizeof(ExpertGroupTask),
+                                           cudaMemcpyHostToDevice, compute_stream_));
+                q4k::moe_batched_gate_up_silu_q8(d_miss_groups_, n_misses, nullptr, d_x_q8_, d_moe_inter_q8_,
+                                                 cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
+                q4k::moe_batched_down_part(d_miss_groups_, n_misses, nullptr, d_moe_inter_q8_, d_moe_part_,
+                                           cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
+            }
+
+            // Finish CPU Phase-1 + Phase-2 while GPU crunches hit_groups + PCIe DMA + miss_groups!
+            ecache.finish_coexec_p2(resolved_batch_, cfg_.moe_inter, cfg_.hidden_size, h_cpu_out_pin_);
+            double tp3 = profile_active_ ? now_ms() : 0.0;
+            if (profile_active_) prof_.moe_fetch_ms += (tp3 - tp1);
+
+            CUDA_CHECK(cudaMemcpyAsync(d_cpu_out_, h_cpu_out_pin_, (size_t)M * cfg_.hidden_size * sizeof(float),
+                                       cudaMemcpyHostToDevice, compute_stream_));
+            q4k::moe_reduce_shexp(d_moe_part_, d_sh_out_, d_sh_scalar_, d_cpu_out_,
+                                  resolved_batch_.gpu_slot_mask, d_out, M, cfg_.hidden_size,
+                                  cfg_.n_experts_used, compute_stream_);
+            if (profile_active_) {
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+                prof_.moe_wait_ms += (now_ms() - tp3);
+            }
+        } else {
+            if (has_fetches) {
+                ecache.execute_prefetch(resolved_batch_, copy_stream_, dma_done_event_);
+            }
+            double tp3 = profile_active_ ? now_ms() : 0.0;
+            if (profile_active_) prof_.moe_fetch_ms += (tp3 - tp1);
+
+            if (has_fetches) {
+                CUDA_CHECK(cudaStreamWaitEvent(compute_stream_, dma_done_event_, 0));
+                int n_misses = (int)resolved_batch_.miss_groups.size();
+                std::memcpy(h_miss_groups_, resolved_batch_.miss_groups.data(), (size_t)n_misses * sizeof(ExpertGroupTask));
+                CUDA_CHECK(cudaMemcpyAsync(d_miss_groups_, h_miss_groups_, (size_t)n_misses * sizeof(ExpertGroupTask),
+                                           cudaMemcpyHostToDevice, compute_stream_));
+                q4k::moe_batched_gate_up_silu_q8(d_miss_groups_, n_misses, nullptr, d_x_q8_, d_moe_inter_q8_,
+                                                 cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
+                q4k::moe_batched_down_part(d_miss_groups_, n_misses, nullptr, d_moe_inter_q8_, d_moe_part_,
+                                           cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
+            }
+            q4k::moe_reduce_shexp(d_moe_part_, d_sh_out_, d_sh_scalar_, nullptr,
+                                  resolved_batch_.gpu_slot_mask, d_out, M, cfg_.hidden_size,
+                                  cfg_.n_experts_used, compute_stream_);
+            if (profile_active_ && has_fetches) {
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+                prof_.moe_wait_ms += (now_ms() - tp3);
+            }
         }
     }
 }
@@ -979,12 +1059,17 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
     }
 
     // 4. Trunk layers 0 .. 39
+    bool pending_post_combine = false;
     for (int il = 0; il < cfg_.n_layers_trunk; ++il) {
         const auto& L = layers_[il];
         double ta0 = profile_active_ ? now_ms() : 0.0;
 
         // Optional PLE / Engram injection at layer 1 (before hc_attn_mix!)
         if (L.is_ple) {
+            if (pending_post_combine) {
+                q4k::hc_post_combine(d_res_hc_, d_block_out_, d_inject_, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
+                pending_post_combine = false;
+            }
             q4k::linear_forward(L.ple_key,   d_ple_embd_, nullptr, d_ple_key_, M, compute_stream_);
             q4k::linear_forward(L.ple_value, d_ple_embd_, nullptr, d_ple_val_, M, compute_stream_);
             q4k::rmsnorm_grouped(d_ple_key_, (const float*)L.ple_norm_key.ptr, d_ple_key_,
@@ -1005,9 +1090,12 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
                 M, cfg_.hc_dim, cfg_.ple_conv_k, cfg_.ple_ngram_size, compute_stream_);
         }
 
-        // Attention HC mix -> Token Mixer (DeltaNet or QSA) -> HC combine
+        // Attention HC mix (fuses previous layer's MoE hc_post_combine + rmsnorm_grouped_q8!)
         run_hc_mix(d_res_hc_, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_down,
-                   L.hc_attn_inject, L.hc_attn_up, d_cur_, d_inject_, M);
+                   L.hc_attn_inject, L.hc_attn_up, d_cur_, d_inject_, M,
+                   pending_post_combine ? d_block_out_ : nullptr,
+                   pending_post_combine ? d_inject_    : nullptr);
+        pending_post_combine = false;
 
         // Capture hc_mixed target features at DFlash2 tap layers (e.g., layers 20, 24, 28, 32, 36)
         if (dflash_ && d_dflash_feats_) {
@@ -1021,11 +1109,10 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
             run_layer_full_attn(il, d_cur_, d_block_out_, M, pos_start);
         }
 
-        q4k::hc_post_combine(d_res_hc_, d_block_out_, d_inject_, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
-
-        // FFN HC mix -> MoE + Shared Expert -> HC combine
+        // FFN HC mix (fuses Attn hc_post_combine + FFN rmsnorm_grouped_q8!)
         run_hc_mix(d_res_hc_, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_down,
-                   L.hc_ffn_inject, L.hc_ffn_up, d_cur_, d_inject_, M);
+                   L.hc_ffn_inject, L.hc_ffn_up, d_cur_, d_inject_, M,
+                   d_block_out_, d_inject_);
         if (profile_active_) {
             CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
             prof_.attn_hc_ms += (now_ms() - ta0);
@@ -1033,7 +1120,13 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
 
         run_layer_ffn_moe(il, d_cur_, d_block_out_, M);
 
-        q4k::hc_post_combine(d_res_hc_, d_block_out_, d_inject_, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
+        // Defer MoE hc_post_combine into next layer's Attn rmsnorm_grouped_q8 (saves 38 launches + 38x 8192 FP32 passes!)
+        if (il + 1 < cfg_.n_layers_trunk && !layers_[il + 1].is_ple) {
+            pending_post_combine = true;
+        } else {
+            q4k::hc_post_combine(d_res_hc_, d_block_out_, d_inject_, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
+            pending_post_combine = false;
+        }
     }
 
     // Save hc-wide residual [M, 8192] for MTP draft head if requested!
@@ -1047,15 +1140,15 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
     }
 
     double tl0 = profile_active_ ? now_ms() : 0.0;
-    // Final output HC mixer (no separate output_norm!) + LM head
-    const float* hc_in = only_last_logits ? (d_res_hc_ + (size_t)(M - 1) * cfg_.hc_dim) : d_res_hc_;
+    // Final output HC mixer (no separate output_norm!) + LM head (d_x_q8_ quantized inline by hc_pre_gated_q8!)
+    float* hc_in = only_last_logits ? (d_res_hc_ + (size_t)(M - 1) * cfg_.hc_dim) : d_res_hc_;
     int M_out = only_last_logits ? 1 : M;
 
     DeviceTensor empty_t;
     run_hc_mix(hc_in, hc_head_norm_, empty_t, hc_head_down_, empty_t, hc_head_up_,
                d_cur_, nullptr, M_out);
 
-    q4k::linear_forward_auto(output_w_, d_cur_, d_x_q8_, d_logits_out, M_out, compute_stream_);
+    q4k::linear_forward(output_w_, d_cur_, d_x_q8_, d_logits_out, M_out, compute_stream_);
     if (profile_active_) {
         CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
         prof_.lm_head_ms += (now_ms() - tl0);
@@ -1089,10 +1182,10 @@ int32_t Qwen4Model::forward_mtp_batch(const std::vector<int32_t>& tokens, int po
     run_hc_mix(d_mtp_res_hc_, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_down,
                L.hc_attn_inject, L.hc_attn_up, d_cur_, d_inject_, M);
     run_layer_full_attn(il, d_cur_, d_block_out_, M, pos_start);
-    q4k::hc_post_combine(d_mtp_res_hc_, d_block_out_, d_inject_, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
 
     run_hc_mix(d_mtp_res_hc_, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_down,
-               L.hc_ffn_inject, L.hc_ffn_up, d_cur_, d_inject_, M);
+               L.hc_ffn_inject, L.hc_ffn_up, d_cur_, d_inject_, M,
+               d_block_out_, d_inject_);
     run_layer_ffn_moe(il, d_cur_, d_block_out_, M);
     q4k::hc_post_combine(d_mtp_res_hc_, d_block_out_, d_inject_, M, cfg_.hc_count, cfg_.hidden_size, compute_stream_);
 
@@ -1107,7 +1200,7 @@ int32_t Qwen4Model::forward_mtp_batch(const std::vector<int32_t>& tokens, int po
     run_hc_mix(d_mtp_res_hc_ + (size_t)(M - 1) * cfg_.hc_dim,
                L.nextn_hc_head_norm, empty_t, L.nextn_hc_head_down, empty_t, L.nextn_hc_head_up,
                d_cur_, nullptr, 1);
-    q4k::linear_forward_auto(output_w_, d_cur_, d_x_q8_, d_logits_, 1, compute_stream_);
+    q4k::linear_forward(output_w_, d_cur_, d_x_q8_, d_logits_, 1, compute_stream_);
     q4k::argmax_f32(d_logits_, d_argmax_, 1, cfg_.vocab_size, compute_stream_);
     CUDA_CHECK(cudaMemcpyAsync(h_argmax_, d_argmax_, sizeof(int32_t), cudaMemcpyDeviceToHost, compute_stream_));
     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
@@ -1174,6 +1267,7 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
     stats.prompt_tokens = (int)prompt_tokens.size();
     cur_moe_mode_   = opts.moe_mode;
     cur_lfu_thresh_ = opts.lfu_promote_thresh;
+    cur_coexec_max_ = opts.coexec_cpu_max;
     reset_state();
     expert_cache_.reset_stats();
     if (cfg_.has_mtp) mtp_expert_cache_.reset_stats();
@@ -1279,10 +1373,12 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             if (!emit_tok(next_tok)) break;
         } else if (do_dflash) {
             // --- DFLASH2 PARALLEL BLOCK-DIFFUSION SPECULATIVE DECODING (100% LOSSLESS) ---
+            double td0 = profile_active_ ? now_ms() : 0.0;
             std::vector<int32_t> drafted;
             dflash_->propose(next_tok, pos, draft_k, opts.dflash_min_conf,
                              output_w_, h_tok_embd_, *ti_tok_embd_,
                              d_logits_, drafted, compute_stream_);
+            if (profile_active_) prof_.dflash_ms += (now_ms() - td0);
 
             int cur_k = (int)drafted.size();
             std::vector<int32_t> verify_toks;
@@ -1323,6 +1419,7 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             }
             if (stopped) break;
 
+            double td1 = profile_active_ ? now_ms() : 0.0;
             int committed = n_accept + 1;
             if (committed < M_v) {
                 restore_and_replay_recurrent_states(committed);
@@ -1330,6 +1427,10 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             }
             // Commit ONLY the accepted tokens' target hc_mixed features into DFlash2's KV cache!
             dflash_->inject(d_dflash_feats_, pos, committed, compute_stream_);
+            if (profile_active_) {
+                CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+                prof_.dflash_ms += (now_ms() - td1);
+            }
 
             pos += committed;
             next_tok = bonus_tok;

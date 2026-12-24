@@ -27,7 +27,13 @@ void run_expert_avx2(
     float* out_accum,           // [M, D] (caller-owned, accumulated into safely per-row!)
     const std::function<void(int, const std::function<void(int)>&)>& parallel_for_fn);
 
-// Single-row dot product helper (exposed for unit testing against FP32 reference!)
+// Single-row, 2-row shared-X, and Unpack-Once Multi-Token AVX2 dot helpers!
 float dot_row_avx2(GGMLType type, const void* w_row, const block_q8_1* x_q8, int K);
+void  dot2_iq4_xs_avx2(const void* w0, const void* w1, const block_q8_1* x_q8, int K, float& out0, float& out1);
+void  dot2_q4_K_avx2(const void* w0, const void* w1, const block_q8_1* x_q8, int K, float& out0, float& out1);
+void  dot2_iq4_xs_multi_avx2(const void* w0, const void* w1, const block_q8_1* x_base,
+                             const int32_t* tok_idx, int n_toks, int nb_x, int K,
+                             float* out0, float* out1);
+void  dot_q4_K_multi_avx2(const void* w, const block_q8_1* x_contig, int n_toks, int nb_x, int K, float* out);
 
 } // namespace cpu_moe

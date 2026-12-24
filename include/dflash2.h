@@ -140,6 +140,15 @@ private:
     float*   h_tk_vals_pin_    = nullptr; // [MAX_ROWS, 16]
     int32_t* h_tk_ids_pin_     = nullptr; // [MAX_ROWS, 16]
     float*   h_sel_hid_pin_    = nullptr; // [MAX_ROWS, selector_rank]
+    int32_t* h_df_params_pin_  = nullptr; // [2] = {pos, valid_ctx_len}
+
+    // Device mask embedding + dynamic params for static CUDA Graph capture!
+    float*          d_mask_embd_        = nullptr; // [D]
+    int32_t*        d_df_params_        = nullptr; // [2] = {pos, valid_ctx_len}
+    cudaGraphExec_t propose_graph_exec_ = nullptr;
+    int             graph_n_draft_      = -1;
+    float*          graph_logits_ptr_   = nullptr;
+    const void*     graph_out_w_ptr_    = nullptr;
 
     std::vector<void*> gpu_allocs_;
     size_t vram_bytes_ = 0;

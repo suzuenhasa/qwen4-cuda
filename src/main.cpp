@@ -37,6 +37,8 @@ static void print_usage(const char* prog) {
         "  --vram-only            100%% All-in-VRAM pruned Qwen 4 mode (zero PCIe, zero per-layer sync, 36 tok/s!)\n"
         "  --profile-file <path>  Save/load English+Code expert calibration profile for --vram-only\n"
         "  --lfu-thresh <N>       LFU promotion threshold for --hybrid (default: 2)\n"
+        "  --coexec <0..6|auto>   Dual-pipe CPU AVX2 co-execution: offload cold 1-tok misses/layer (default: 0, auto=-1)\n"
+        "  --threads <N>          CPU worker threads for AVX2/staging (default: 8)\n"
         "  --profile              Print per-stage millisecond breakdown\n",
         prog);
 }
@@ -73,12 +75,12 @@ static void print_stats(const GenerateStats& st, const char* label) {
     }
     if (st.profile.n_calls > 0) {
         double n = (double)st.profile.n_calls;
-        std::printf("[%s] Per-step breakdown (%d steps): Embd/PLE=%.2f ms | Attn+HC=%.2f ms | Route=%.2f ms | MoE-Hit=%.2f ms | MoE-Fetch=%.2f ms | MoE-MissWait=%.2f ms | LMHead=%.2f ms\n",
+        std::printf("[%s] Per-step breakdown (%d steps): Embd/PLE=%.2f | Attn+HC=%.2f | Route=%.2f | MoE-Hit=%.2f | MoE-Fetch=%.2f | MoE-Wait=%.2f | LMHead=%.2f | DFlash2=%.2f ms\n",
                     label, st.profile.n_calls,
                     st.profile.embd_ple_ms / n, st.profile.attn_hc_ms / n,
                     st.profile.moe_route_ms / n, st.profile.moe_hit_ms / n,
                     st.profile.moe_fetch_ms / n, st.profile.moe_wait_ms / n,
-                    st.profile.lm_head_ms / n);
+                    st.profile.lm_head_ms / n, st.profile.dflash_ms / n);
     }
 }
 
@@ -197,6 +199,7 @@ int main(int argc, char** argv) {
     bool bench_mode = false;
     int  serve_port = 0;
     int  max_ctx = 8192;
+    int  n_workers = 8;
     size_t vram_cache_mb = 0;
     size_t ram_cache_mb  = 0;
 
@@ -232,6 +235,11 @@ int main(int argc, char** argv) {
         else if (a == "--vram-only") opts.moe_mode = MoEMode::VRAM_ONLY;
         else if (a == "--profile-file") profile_file = need_arg("--profile-file");
         else if (a == "--lfu-thresh") opts.lfu_promote_thresh = (uint32_t)std::atoi(need_arg("--lfu-thresh").c_str());
+        else if (a == "--coexec") {
+            std::string cv = need_arg("--coexec");
+            opts.coexec_cpu_max = (cv == "auto") ? -1 : std::atoi(cv.c_str());
+        }
+        else if (a == "--threads") n_workers = std::max(1, std::atoi(need_arg("--threads").c_str()));
         else if (a == "--profile") opts.profile = true;
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
     }
@@ -248,7 +256,7 @@ int main(int argc, char** argv) {
     }
 
     Qwen4Model model;
-    if (!model.load(model_path, engram_path, max_ctx, vram_cache_mb, ram_cache_mb, /*load_mtp=*/dflash_path.empty(), dflash_path)) {
+    if (!model.load(model_path, engram_path, max_ctx, vram_cache_mb, ram_cache_mb, /*load_mtp=*/dflash_path.empty(), dflash_path, n_workers)) {
         std::fprintf(stderr, "Failed to load Qwen4 model.\n");
         return 1;
     }
@@ -296,27 +304,91 @@ int main(int argc, char** argv) {
             std::printf("[PARITY] Standard vs DFlash2 greedy token match: %d / %zu (%s)\n",
                         exact_match, n_cmp, (exact_match == (int)n_cmp && tok_ref.size() == tok_warm.size()) ? "100% BIT-EXACT!" : "DIFF!");
 
-            for (float cf : {0.25f, 0.35f, 0.50f, 0.0f}) {
-                std::printf("\n=== DFLASH2 BENCH: Warm --streaming --dflash --draft-k 7 --dflash-conf %.2f ===\n", cf);
+            for (float cf : {0.35f, 0.50f}) {
+                std::printf("\n=== DFLASH2 BENCH: Warm --streaming --dflash --draft-k 7 --dflash-conf %.2f (coexec=0) ===\n", cf);
                 bo.moe_mode = MoEMode::STREAMING_PCIE;
                 bo.use_dflash = true;
                 bo.mtp_draft_k = 7;
                 bo.dflash_min_conf = cf;
+                bo.coexec_cpu_max = 0;
                 GenerateStats sd;
                 auto tok_d = model.generate(ids, bo, sd);
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "DFlash2-Stream-C%.2f", cf);
                 print_stats(sd, lbl);
+                int em = 0;
+                size_t nc = std::min(tok_ref.size(), tok_d.size());
+                for (size_t i = 0; i < nc; ++i) if (tok_ref[i] == tok_d[i]) em++;
+                std::printf("[PARITY Warm Std vs %s]: %d / %zu (%s)\n", lbl, em, nc,
+                            (em == (int)nc && tok_ref.size() == tok_d.size()) ? "100% BIT-EXACT!" : "DIFF");
             }
 
-            std::printf("\n=== DFLASH2 BENCH: Warm --hybrid --dflash --draft-k 7 --dflash-conf 0.35 ===\n");
-            bo.moe_mode = MoEMode::HYBRID_AVX2;
-            bo.use_dflash = true;
-            bo.mtp_draft_k = 7;
-            bo.dflash_min_conf = 0.35f;
-            GenerateStats sh;
-            model.generate(ids, bo, sh);
-            print_stats(sh, "DFlash2-Hybrid-C0.35");
+            for (int ce : {2, 3, -1}) {
+                std::printf("\n=== DFLASH2 BENCH: Warm --streaming --dflash --dflash-conf 0.35 --coexec %s ===\n",
+                            ce < 0 ? "auto" : std::to_string(ce).c_str());
+                bo.moe_mode = MoEMode::STREAMING_PCIE;
+                bo.use_dflash = true;
+                bo.mtp_draft_k = 7;
+                bo.dflash_min_conf = 0.35f;
+                bo.coexec_cpu_max = ce;
+                GenerateStats sc;
+                auto tok_c = model.generate(ids, bo, sc);
+                char lbl[64];
+                if (ce < 0) std::snprintf(lbl, sizeof(lbl), "DFlash2-CoExecAuto-C0.35");
+                else        std::snprintf(lbl, sizeof(lbl), "DFlash2-CoExec%d-C0.35", ce);
+                print_stats(sc, lbl);
+                int em = 0;
+                size_t nc = std::min(tok_ref.size(), tok_c.size());
+                for (size_t i = 0; i < nc; ++i) if (tok_ref[i] == tok_c[i]) em++;
+                std::printf("[PARITY Warm Std vs %s]: %d / %zu (%s)\n", lbl, em, nc,
+                            (em == (int)nc && tok_ref.size() == tok_c.size()) ? "100% BIT-EXACT!" : "DIFF");
+            }
+
+            {
+                std::printf("\n=== DFLASH2 BENCH: Warm --streaming --dflash --draft-k 5 --dflash-conf 0.35 --coexec auto ===\n");
+                bo.moe_mode = MoEMode::STREAMING_PCIE;
+                bo.use_dflash = true;
+                bo.mtp_draft_k = 5;
+                bo.dflash_min_conf = 0.35f;
+                bo.coexec_cpu_max = -1;
+                GenerateStats sk5;
+                auto tok_k5 = model.generate(ids, bo, sk5);
+                print_stats(sk5, "DFlash2-CoExecAuto-K5-C0.35");
+                int em = 0;
+                size_t nc = std::min(tok_ref.size(), tok_k5.size());
+                for (size_t i = 0; i < nc; ++i) if (tok_ref[i] == tok_k5[i]) em++;
+                std::printf("[PARITY Warm Std vs CoExecAuto-K5]: %d / %zu\n", em, nc);
+            }
+
+            for (float hcf : {0.35f, 0.50f}) {
+                std::printf("\n=== DFLASH2 BENCH: Warm --hybrid --dflash --draft-k 7 --dflash-conf %.2f ===\n", hcf);
+                bo.moe_mode = MoEMode::HYBRID_AVX2;
+                bo.use_dflash = true;
+                bo.mtp_draft_k = 7;
+                bo.dflash_min_conf = hcf;
+                bo.coexec_cpu_max = 0;
+                GenerateStats sh;
+                auto tok_h = model.generate(ids, bo, sh);
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "DFlash2-Hybrid-C%.2f", hcf);
+                print_stats(sh, lbl);
+                if (hcf == 0.35f) {
+                    GenerateStats sh2;
+                    model.generate(ids, bo, sh2);
+                    print_stats(sh2, "DFlash2-Hybrid-C0.35-Steady");
+                }
+            }
+            {
+                std::printf("\n=== DFLASH2 BENCH: Warm --hybrid --dflash --draft-k 5 --dflash-conf 0.50 ===\n");
+                bo.moe_mode = MoEMode::HYBRID_AVX2;
+                bo.use_dflash = true;
+                bo.mtp_draft_k = 5;
+                bo.dflash_min_conf = 0.50f;
+                bo.coexec_cpu_max = 0;
+                GenerateStats sh5;
+                model.generate(ids, bo, sh5);
+                print_stats(sh5, "DFlash2-Hybrid-K5-C0.50");
+            }
             return 0;
         }
 

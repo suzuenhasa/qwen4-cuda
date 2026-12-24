@@ -52,7 +52,8 @@ public:
               const std::vector<LayerExpertSource>& layer_srcs,
               int n_experts_per_layer,
               size_t vram_budget_bytes,
-              size_t ram_budget_bytes);
+              size_t ram_budget_bytes,
+              int n_workers = 8);
 
     void reset_stats() { stats_.reset(); }
     const ExpertCacheStats& stats() const { return stats_; }
@@ -70,8 +71,9 @@ public:
     // and return ready-to-launch ExpertTask arrays for BOTH hits (ready NOW on compute_stream)
     // and misses (ready after `dma_event` completes on copy_stream)!
     struct PendingFetch {
-        int exp;
-        int gpu_slot;
+        int  exp;
+        int  gpu_slot;
+        bool is_hot; // true -> eligible for Tier-1.5 pinned cache; false -> cold scratch bypass!
     };
 
     struct CpuExpertGroup {
@@ -79,6 +81,7 @@ public:
         int32_t n_toks;
         int32_t tok_idx[8];
         float   weight[8];
+        uint8_t slot_k[8];
         int     promote_gpu_slot; // >= 0 if LFU-promoted to GPU asynchronously!
     };
 
@@ -87,19 +90,47 @@ public:
         std::vector<ExpertGroupTask> miss_groups;   // used in streaming PCIe mode
         std::vector<PendingFetch>    fetches;       // used in streaming PCIe mode
         std::vector<CpuExpertGroup>  cpu_groups;    // used in Hybrid AVX2 CPU-miss mode!
+        uint64_t gpu_slot_mask = ~0ULL;             // bit (m*8 + k) == 1 if GPU computes slot (m, k)
         int layer = 0;
     };
 
-    // Streaming PCIe mode (Plan -> Prefetch -> GPU Miss Compute)
+    // Streaming PCIe mode (Aging-LFU Hot Cache + Cold Scratch Bypass + Optional Dual-Pipe CPU Co-Exec!)
+    // coexec_cpu_max: 0 = pure PCIe, >0 = up to N cold 1-tok misses on CPU, <0 = adaptive balanced offload!
     void plan_batch(
         int layer,
         const int32_t* h_topk_ids,
         const float*   h_topk_weights,
         int M, int K,
-        ResolvedBatch& out);
+        ResolvedBatch& out,
+        int coexec_cpu_max = 0);
 
+    // Re-add execute_prefetch declaration alongside split zero-bubble co-execution
     void execute_prefetch(
         const ResolvedBatch& batch,
+        cudaStream_t copy_stream,
+        cudaEvent_t  dma_done_event);
+
+    // Zero-Bubble Split Co-Execution:
+    //   1) start_prefetch_and_coexec_p1() fires Tier-1.5 DMAs, dispatches worker wave (DMA stage + CPU P1),
+    //      and RETURNS THE INSTANT dma_done_event is recorded (~0.08 ms!) so GPU can launch miss_groups IMMEDIATELY!
+    //   2) finish_coexec_p2() joins Wave 1, quantizes intermediates, and runs CPU P2 (down_proj) in parallel with GPU!
+    void start_prefetch_and_coexec_p1(
+        const ResolvedBatch& batch,
+        const block_q8_1* h_x_q8,
+        int K_dim, int inter_dim,
+        cudaStream_t copy_stream,
+        cudaEvent_t  dma_done_event);
+
+    void finish_coexec_p2(
+        const ResolvedBatch& batch,
+        int inter_dim, int D_dim,
+        float* h_cpu_out);
+
+    void execute_prefetch_and_coexec(
+        const ResolvedBatch& batch,
+        const block_q8_1* h_x_q8,
+        int K_dim, int inter_dim, int D_dim,
+        float* h_cpu_out,
         cudaStream_t copy_stream,
         cudaEvent_t  dma_done_event);
 
@@ -151,11 +182,14 @@ private:
     size_t off_up_ = 0;
     size_t off_down_ = 0;
 
-    // Tier 1: GPU GDDR6 LRU pool
+    // Tier 1: GPU GDDR6 Aging-LFU Hot Cache + Non-Polluting Cold Scratch Slots!
     uint8_t* d_pool_ = nullptr;
     int n_gpu_slots_ = 0;
+    int n_hot_slots_ = 0;                // [0 .. n_hot_slots_-1] = LFU-protected hot cache
+    int n_scratch_slots_ = 0;            // [n_hot_slots_ .. n_gpu_slots_-1] = cold bypass scratch
+    uint64_t freq_age_counter_ = 0;      // triggers periodic >>1 frequency aging for topic shifts
     std::vector<int32_t> gpu_slot_of_;   // [n_layers * n_experts] -> slot or -1
-    std::vector<int32_t> gpu_key_of_;    // [n_gpu_slots] -> (l * n_experts + e) or -1
+    std::vector<int32_t> gpu_key_of_;    // [n_hot_slots_] -> (l * n_experts + e) or -1
     std::vector<int32_t> gpu_prev_;
     std::vector<int32_t> gpu_next_;
     std::vector<uint64_t> gpu_epoch_;    // prevents evicting active layer's experts!
@@ -201,6 +235,19 @@ private:
     uint64_t                 pool_gen_ = 0;
     bool                     pool_stop_ = false;
     std::mutex               ram_lru_mtx_;
+    std::mutex               dma_submit_mtx_;
+
+    // Persistent scratch for zero-bubble split co-execution & batched hybrid AVX2
+    struct StageCopyJob { int fetch_idx; uint8_t* dst_pinned; };
+    StageCopyJob             coexec_jobs_[64];
+    int                      coexec_n_jobs_ = 0;
+    const uint8_t*           coexec_cg_ptrs_[64];
+    std::vector<float>       coexec_inter_f32_;
+    std::vector<block_q8_1>  coexec_inter_q8_;
+    bool                     coexec_wave1_active_ = false;
+    std::mutex               dma_ready_mtx_;
+    std::condition_variable  dma_ready_cv_;
+    bool                     dma_ready_flag_ = false;
 
     // LFU frequency counters + All-in-VRAM pinned tables
     std::vector<uint32_t> freq_;            // [n_layers * n_experts]
@@ -214,6 +261,8 @@ private:
 
     void start_workers(int n_threads);
     void stop_workers();
+    void parallel_for_async(int n_tasks, const std::function<void(int)>& fn);
+    void wait_workers();
     void parallel_for(int n_tasks, const std::function<void(int)>& fn);
     void lru_touch(std::vector<int32_t>& prev, std::vector<int32_t>& next,
                    int32_t& head, int32_t& tail, int32_t slot);

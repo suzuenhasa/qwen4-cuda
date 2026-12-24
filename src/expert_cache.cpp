@@ -4,7 +4,11 @@
 #include <cstring>
 #include <fstream>
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <memory>
 #include <unordered_map>
+#include <immintrin.h>
 
 ExpertCache::~ExpertCache() {
     stop_workers();
@@ -23,6 +27,11 @@ void ExpertCache::start_workers(int n_threads) {
         workers_.emplace_back([this]() {
             uint64_t my_gen = 0;
             while (true) {
+                // Brief spin-wait (~40 us) before sleeping on condvar -> ~0.5 us wakeup across 40 layers!
+                for (int spin = 0; spin < 2000; ++spin) {
+                    if (pool_stop_ || pool_gen_ != my_gen) break;
+                    _mm_pause();
+                }
                 std::unique_lock<std::mutex> lk(pool_mtx_);
                 pool_cv_.wait(lk, [&]() { return pool_stop_ || pool_gen_ != my_gen; });
                 if (pool_stop_) return;
@@ -53,8 +62,9 @@ void ExpertCache::stop_workers() {
     workers_.clear();
 }
 
-void ExpertCache::parallel_for(int n_tasks, const std::function<void(int)>& fn) {
-    if (n_tasks <= 1 || workers_.empty()) {
+void ExpertCache::parallel_for_async(int n_tasks, const std::function<void(int)>& fn) {
+    if (n_tasks <= 0) return;
+    if (n_tasks == 1 || workers_.empty()) {
         for (int i = 0; i < n_tasks; ++i) fn(i);
         return;
     }
@@ -67,8 +77,21 @@ void ExpertCache::parallel_for(int n_tasks, const std::function<void(int)>& fn) 
         pool_gen_++;
     }
     pool_cv_.notify_all();
+}
+
+void ExpertCache::wait_workers() {
+    if (workers_.empty()) return;
     std::unique_lock<std::mutex> lk(pool_mtx_);
     pool_done_cv_.wait(lk, [&]() { return pool_remaining_ == 0; });
+}
+
+void ExpertCache::parallel_for(int n_tasks, const std::function<void(int)>& fn) {
+    if (n_tasks <= 1 || workers_.empty()) {
+        for (int i = 0; i < n_tasks; ++i) fn(i);
+        return;
+    }
+    parallel_for_async(n_tasks, fn);
+    wait_workers();
 }
 
 void ExpertCache::lru_touch(std::vector<int32_t>& prev, std::vector<int32_t>& next,
@@ -120,7 +143,8 @@ bool ExpertCache::init(const GGUFFile& gguf,
                        const std::vector<LayerExpertSource>& layer_srcs,
                        int n_experts_per_layer,
                        size_t vram_budget_bytes,
-                       size_t ram_budget_bytes) {
+                       size_t ram_budget_bytes,
+                       int n_workers) {
     gguf_ = &gguf;
     srcs_ = layer_srcs;
     n_layers_ = (int)layer_srcs.size();
@@ -149,43 +173,63 @@ bool ExpertCache::init(const GGUFFile& gguf,
     size_t gpu_bytes = (size_t)n_gpu_slots_ * slot_bytes_;
     CUDA_CHECK(cudaMalloc(&d_pool_, gpu_bytes));
 
+    // Reserve 48 transient scratch slots on trunk cache for non-polluting cold bypass!
+    n_scratch_slots_ = (n_layers_ > 1 && n_gpu_slots_ >= 256) ? 48 : 0;
+    n_hot_slots_     = n_gpu_slots_ - n_scratch_slots_;
+
     gpu_slot_of_.assign(total_experts, -1);
     freq_.assign(total_experts, 0u);
     gpu_key_of_.assign(n_gpu_slots_, -1);
-    gpu_prev_.resize(n_gpu_slots_);
-    gpu_next_.resize(n_gpu_slots_);
+    gpu_prev_.resize(n_hot_slots_);
+    gpu_next_.resize(n_hot_slots_);
     gpu_epoch_.assign(n_gpu_slots_, 0);
-    for (int i = 0; i < n_gpu_slots_; ++i) {
+    for (int i = 0; i < n_hot_slots_; ++i) {
         gpu_prev_[i] = i - 1;
-        gpu_next_[i] = (i + 1 < n_gpu_slots_) ? (i + 1) : -1;
+        gpu_next_[i] = (i + 1 < n_hot_slots_) ? (i + 1) : -1;
     }
     gpu_lru_head_ = 0;
-    gpu_lru_tail_ = n_gpu_slots_ - 1;
+    gpu_lru_tail_ = n_hot_slots_ - 1;
 
-    // Allocate pinned host staging ring (double-buffered, 64 slots = ~104 MiB)
+    // Allocate pinned host staging ring (64 slots = ~104 MiB)
     CUDA_CHECK(cudaHostAlloc(&h_stage_, (size_t)MAX_STAGE_SLOTS * slot_bytes_, cudaHostAllocDefault));
 
-    // Tier 1.5: Pinned Host RAM Zero-Copy DMA pool (up to 512 MiB for trunk -> 12.05 GB/s PCIe 3.0!)
+    // Tier 1.5: Pinned Host RAM Zero-Copy DMA pool:
+    // - On bare-metal Linux with >=24 GB avail RAM, probes up to 100% of experts (~16.3 GiB) for ZERO-COPY 12.2 GB/s DMA!
+    // - On WSL2 (1 GiB cudaHostAlloc cap), falls back smoothly to 832 MiB (512 pinned slots).
     if (n_layers_ > 1) {
-        size_t pin_try_bytes = 512ULL << 20;
-        int want_pin = (int)(pin_try_bytes / slot_bytes_);
-        if (want_pin > 0 && cudaHostAlloc(&h_pin_pool_, (size_t)want_pin * slot_bytes_, cudaHostAllocDefault) == cudaSuccess) {
-            n_pin_slots_ = want_pin;
-            pin_slot_of_.assign(total_experts, -1);
-            pin_key_of_.assign(n_pin_slots_, -1);
-            pin_prev_.resize(n_pin_slots_);
-            pin_next_.resize(n_pin_slots_);
-            for (int i = 0; i < n_pin_slots_; ++i) {
-                pin_prev_[i] = i - 1;
-                pin_next_[i] = (i + 1 < n_pin_slots_) ? (i + 1) : -1;
+        size_t full_need_mb = ((size_t)total_experts * slot_bytes_ + (1ULL << 20) - 1) >> 20;
+        size_t max_pin_mb = (ram_budget_bytes >= (18ULL << 30))
+            ? full_need_mb
+            : std::min<size_t>(832, ram_budget_bytes >> 20);
+        const size_t try_mbs[] = {full_need_mb, 12288, 8192, 4096, 2048, 832, 768, 704, 640, 512, 384};
+        for (size_t mb : try_mbs) {
+            if (mb > max_pin_mb) continue;
+            int want_pin = (int)std::min<size_t>((size_t)total_experts, ((mb << 20) + slot_bytes_ - 1) / slot_bytes_);
+            if (want_pin <= 0) continue;
+            if (cudaHostAlloc(&h_pin_pool_, (size_t)want_pin * slot_bytes_, cudaHostAllocDefault) == cudaSuccess) {
+                n_pin_slots_ = want_pin;
+                pin_slot_of_.assign(total_experts, -1);
+                pin_key_of_.assign(n_pin_slots_, -1);
+                pin_prev_.resize(n_pin_slots_);
+                pin_next_.resize(n_pin_slots_);
+                for (int i = 0; i < n_pin_slots_; ++i) {
+                    pin_prev_[i] = i - 1;
+                    pin_next_[i] = (i + 1 < n_pin_slots_) ? (i + 1) : -1;
+                }
+                pin_lru_head_ = 0;
+                pin_lru_tail_ = n_pin_slots_ - 1;
+                break;
             }
-            pin_lru_head_ = 0;
-            pin_lru_tail_ = n_pin_slots_ - 1;
+            cudaGetLastError(); // clear OOM sticky status before trying smaller size
         }
     }
 
-    // Tier 2: Host RAM contiguous LRU pool
-    n_ram_slots_ = (int)std::min<size_t>((size_t)total_experts, ram_budget_bytes / slot_bytes_);
+    // Tier 2: Host RAM contiguous LRU pool (skip duplicate pool if Tier-1.5 already pinned 100% of experts!)
+    size_t pin_bytes = (size_t)n_pin_slots_ * slot_bytes_;
+    size_t tier2_budget = (n_pin_slots_ >= total_experts)
+        ? 0
+        : (pin_bytes > (1ULL << 30) && ram_budget_bytes > pin_bytes ? (ram_budget_bytes - pin_bytes) : ram_budget_bytes);
+    n_ram_slots_ = (int)std::min<size_t>((size_t)total_experts, tier2_budget / slot_bytes_);
     if (n_ram_slots_ > 0) {
         size_t ram_bytes = (size_t)n_ram_slots_ * slot_bytes_;
         h_ram_pool_ = (uint8_t*)std::malloc(ram_bytes);
@@ -207,14 +251,15 @@ bool ExpertCache::init(const GGUFFile& gguf,
         }
     }
 
-    std::printf("[expert_cache] Slot=%.2f MiB | Tier-1 VRAM: %d/%d (%.2f GiB, %.1f%%) | Tier-1.5 Pinned: %d (%.2f GiB @ 12 GB/s) | Tier-2 RAM: %d (%.2f GiB)\n",
+    std::printf("[expert_cache] Slot=%.2f MiB | Tier-1 VRAM: %d/%d (%.2f GiB, %.1f%%) | Tier-1.5 Pinned: %d (%.2f GiB @ 12 GB/s) | Tier-2 RAM: %d (%.2f GiB) | Workers: %d\n",
                 slot_bytes_ / (1024.0 * 1024.0),
                 n_gpu_slots_, total_experts, gpu_bytes / (1024.0 * 1024.0 * 1024.0),
                 100.0 * n_gpu_slots_ / total_experts,
                 n_pin_slots_, (double)n_pin_slots_ * slot_bytes_ / (1024.0 * 1024.0 * 1024.0),
-                n_ram_slots_, (double)n_ram_slots_ * slot_bytes_ / (1024.0 * 1024.0 * 1024.0));
+                n_ram_slots_, (double)n_ram_slots_ * slot_bytes_ / (1024.0 * 1024.0 * 1024.0),
+                std::max(1, n_workers));
     std::fflush(stdout);
-    start_workers(8);
+    start_workers(std::max(1, n_workers));
     return true;
 }
 
@@ -241,6 +286,10 @@ void ExpertCache::load_expert_to_buf(int layer, int exp, uint8_t* dst) {
     gguf_->read_tensor_slice(*s.gate_ti, (size_t)exp * s.gate_exp_bytes, dst,            s.gate_exp_bytes);
     gguf_->read_tensor_slice(*s.up_ti,   (size_t)exp * s.up_exp_bytes,   dst + off_up_,  s.up_exp_bytes);
     gguf_->read_tensor_slice(*s.down_ti, (size_t)exp * s.down_exp_bytes, dst + off_down_, s.down_exp_bytes);
+    // Drop OS page cache for these slices immediately so shard-1 doesn't duplicate 15 GiB & swap-thrash h_ram_pool_!
+    gguf_->drop_slice_page_cache(*s.gate_ti, (size_t)exp * s.gate_exp_bytes, s.gate_exp_bytes);
+    gguf_->drop_slice_page_cache(*s.up_ti,   (size_t)exp * s.up_exp_bytes,   s.up_exp_bytes);
+    gguf_->drop_slice_page_cache(*s.down_ti, (size_t)exp * s.down_exp_bytes, s.down_exp_bytes);
 
     // Promote into Tier-2 RAM LRU pool!
     int dst_ram_slot = -1;
@@ -300,25 +349,40 @@ void ExpertCache::plan_batch(
         const int32_t* h_topk_ids,
         const float*   h_topk_weights,
         int M, int K,
-        ResolvedBatch& out) {
+        ResolvedBatch& out,
+        int coexec_cpu_max) {
     out.hit_groups.clear();
     out.miss_groups.clear();
     out.fetches.clear();
+    out.cpu_groups.clear();
+    out.gpu_slot_mask = ~0ULL;
     out.layer = layer;
 
     cur_epoch_++;
 
-    // Fast O(1) lookup arrays for this layer (n_experts = 256 -> stack array, zero heap alloc!)
+    // Periodic frequency aging (every 262,144 lookups) so hot set adapts cleanly to topic shifts!
+    freq_age_counter_ += (uint64_t)(M * K);
+    if (freq_age_counter_ >= 262144ULL) {
+        freq_age_counter_ = 0;
+        for (auto& fv : freq_) fv = (fv + 1u) >> 1;
+    }
+
     int16_t hit_gidx[256];
-    int16_t miss_gidx[256];
-    std::memset(hit_gidx,  -1, sizeof(hit_gidx));
-    std::memset(miss_gidx, -1, sizeof(miss_gidx));
+    int16_t uniq_miss_idx[256];
+    std::memset(hit_gidx,      -1, sizeof(hit_gidx));
+    std::memset(uniq_miss_idx, -1, sizeof(uniq_miss_idx));
 
-    struct PendingMiss { int exp; int tok; float weight; };
-    PendingMiss pending[64];
-    int n_pending = 0;
+    struct UniqMiss {
+        int     exp;
+        int32_t n_toks;
+        int32_t tok_idx[8];
+        float   weight[8];
+        uint8_t slot_k[8];
+    };
+    UniqMiss umiss[64];
+    int n_umiss = 0;
 
-    // Pass 1: Group GPU hits and pin their epoch immediately so misses cannot evict them!
+    // Pass 1: Group GPU hits & pin their epoch immediately so misses cannot evict them!
     for (int m = 0; m < M; ++m) {
         for (int k = 0; k < K; ++k) {
             int exp = h_topk_ids[m * K + k];
@@ -340,44 +404,112 @@ void ExpertCache::plan_batch(
                 auto& grp = out.hit_groups[gi];
                 grp.tok_idx[grp.n_toks] = m;
                 grp.weight[grp.n_toks]  = w;
+                grp.slot_k[grp.n_toks]  = (uint8_t)k;
                 grp.n_toks++;
             } else {
                 stats_.gpu_misses++;
-                pending[n_pending++] = {exp, m, w};
+                int16_t ui = uniq_miss_idx[exp];
+                if (ui < 0) {
+                    ui = (int16_t)(n_umiss++);
+                    uniq_miss_idx[exp] = ui;
+                    umiss[ui].exp = exp;
+                    umiss[ui].n_toks = 0;
+                }
+                auto& um = umiss[ui];
+                um.tok_idx[um.n_toks] = m;
+                um.weight[um.n_toks]  = w;
+                um.slot_k[um.n_toks]  = (uint8_t)k;
+                um.n_toks++;
             }
         }
     }
 
-    // Assign contiguous inter_base offsets for hit groups
     int hit_cursor = 0;
     for (auto& grp : out.hit_groups) {
         grp.inter_base = hit_cursor;
         hit_cursor += grp.n_toks;
     }
 
-    if (n_pending == 0) return;
+    if (n_umiss == 0) return;
 
-    // Pass 2: Deduplicate unique misses, allocate LRU slots, and group tokens per unique miss!
-    for (int i = 0; i < n_pending; ++i) {
-        int exp = pending[i].exp;
-        int16_t gi = miss_gidx[exp];
-        if (gi < 0) {
-            int key = layer * n_experts_ + exp;
-            int slot = pick_gpu_victim();
+    // Pass 2: 4-Way Sampled Aging-LFU Hot Cache Admission + Cold Scratch Bypass + Adaptive Dual-Pipe CPU Co-Exec!
+    int scratch_used = 0;
+    int cpu_offloaded = 0;
+    bool adaptive = (coexec_cpu_max < 0);
+    int effective_cap = adaptive ? std::min(5, (n_umiss + 2) / 2) : coexec_cpu_max;
+    bool allow_coexec = adaptive ? (n_umiss >= 1) : (coexec_cpu_max > 0 && n_umiss >= 2);
+
+    for (int i = 0; i < n_umiss; ++i) {
+        const auto& um = umiss[i];
+        int key = layer * n_experts_ + um.exp;
+        uint32_t f = freq_[key];
+
+        // Sample up to 4 unpinned slots from LRU tail to pick the coldest victim!
+        int32_t best_cand = -1;
+        uint32_t best_vf = UINT32_MAX;
+        int32_t s = gpu_lru_tail_;
+        int sampled = 0;
+        while (s >= 0 && sampled < 4) {
+            if (gpu_epoch_[s] != cur_epoch_) {
+                int32_t ok = gpu_key_of_[s];
+                uint32_t vf = (ok < 0) ? 0u : freq_[ok];
+                if (vf < best_vf) {
+                    best_vf = vf;
+                    best_cand = s;
+                    if (vf == 0u) break; // empty slot!
+                }
+                sampled++;
+            }
+            s = gpu_prev_[s];
+        }
+        if (best_cand < 0) best_cand = pick_gpu_victim();
+
+        bool is_empty = (gpu_key_of_[best_cand] < 0);
+        // 4-Way Sampled Aging-LFU admission (tie-breaks in favor of recency!)
+        bool admit_hot = is_empty || (f >= best_vf) || (n_scratch_slots_ == 0);
+
+        // Dual-Pipe Co-Execution: offload cold single-token (n_toks == 1) misses to 8-core Ryzen AVX2
+        // (zero PCIe weight fetch, zero VRAM scratch slot, overlapped with GPU hit_groups + PCIe DMA!)
+        if (!admit_hot && allow_coexec && um.n_toks == 1 && cpu_offloaded < effective_cap) {
+            CpuExpertGroup cg{};
+            cg.exp = um.exp;
+            cg.n_toks = 1;
+            cg.tok_idx[0] = um.tok_idx[0];
+            cg.weight[0]  = um.weight[0];
+            cg.slot_k[0]  = um.slot_k[0];
+            cg.promote_gpu_slot = -1;
+            out.cpu_groups.push_back(cg);
+            out.gpu_slot_mask &= ~(1ULL << (um.tok_idx[0] * K + um.slot_k[0]));
+            cpu_offloaded++;
+            continue;
+        }
+
+        int slot = -1;
+        bool is_hot_slot = false;
+        if (admit_hot || scratch_used >= n_scratch_slots_) {
+            slot = best_cand;
+            int32_t old_key = gpu_key_of_[slot];
+            if (old_key >= 0) gpu_slot_of_[old_key] = -1;
             gpu_key_of_[slot] = key;
             gpu_slot_of_[key] = slot;
-            gpu_epoch_[slot] = cur_epoch_;
+            gpu_epoch_[slot]  = cur_epoch_;
             lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, slot);
-            out.fetches.push_back({exp, slot});
-
-            gi = (int16_t)out.miss_groups.size();
-            miss_gidx[exp] = gi;
-            out.miss_groups.push_back(make_group_template(layer, slot));
+            is_hot_slot = true;
+        } else {
+            // Cold bypass into transient scratch slot -> ZERO hot-cache pollution!
+            slot = n_hot_slots_ + scratch_used++;
+            is_hot_slot = false;
         }
-        auto& grp = out.miss_groups[gi];
-        grp.tok_idx[grp.n_toks] = pending[i].tok;
-        grp.weight[grp.n_toks]  = pending[i].weight;
-        grp.n_toks++;
+
+        out.fetches.push_back({um.exp, slot, is_hot_slot});
+        ExpertGroupTask grp = make_group_template(layer, slot);
+        grp.n_toks = um.n_toks;
+        for (int t = 0; t < um.n_toks; ++t) {
+            grp.tok_idx[t] = um.tok_idx[t];
+            grp.weight[t]  = um.weight[t];
+            grp.slot_k[t]  = um.slot_k[t];
+        }
+        out.miss_groups.push_back(grp);
     }
 
     int miss_cursor = 0;
@@ -394,15 +526,12 @@ void ExpertCache::execute_prefetch(
     int n_f = (int)batch.fetches.size();
     if (n_f == 0) return;
 
-    // Partition misses into Tier-1.5 Pinned Zero-Copy hits (instant 12.05 GB/s DMA!)
-    // vs Tier-2/3 misses that need parallel copy into staging/pinned!
     struct CopyJob {
         int fetch_idx;
         uint8_t* dst_pinned;
     };
     CopyJob jobs[64];
     int n_jobs = 0;
-    const uint8_t* dma_src[64];
 
     for (int i = 0; i < n_f; ++i) {
         int key = batch.layer * n_experts_ + batch.fetches[i].exp;
@@ -410,21 +539,19 @@ void ExpertCache::execute_prefetch(
             int ps = pin_slot_of_[key];
             lru_touch(pin_prev_, pin_next_, pin_lru_head_, pin_lru_tail_, ps);
             stats_.ram_hits++;
-            dma_src[i] = h_pin_pool_ + (size_t)ps * slot_bytes_;
-            // Fire IMMEDIATELY at 12.05 GB/s while other misses are being staged!
+            const uint8_t* src = h_pin_pool_ + (size_t)ps * slot_bytes_;
+            // Fire IMMEDIATELY at 12.2 GB/s while other misses stage!
             CUDA_CHECK(cudaMemcpyAsync(
                 d_pool_ + (size_t)batch.fetches[i].gpu_slot * slot_bytes_,
-                dma_src[i],
-                slot_bytes_,
-                cudaMemcpyHostToDevice,
-                copy_stream));
+                src, slot_bytes_, cudaMemcpyHostToDevice, copy_stream));
             stats_.unique_pcie_fetches++;
             stats_.pcie_bytes += slot_bytes_;
         } else {
-            // Allocate a Tier-1.5 pinned slot directly if available (saves a staging copy AND promotes!),
-            // otherwise use the pinned staging ring!
+            // Promote into Tier-1.5 pinned pool when Tier-1.5 holds all experts (bare-metal Linux!),
+            // or for hot misses when Tier-1.5 is smaller (protects small WSL2 pinned pool from cold scans!)
             uint8_t* dst_ptr = nullptr;
-            if (n_pin_slots_ > 0) {
+            bool full_pin = (n_pin_slots_ >= n_layers_ * n_experts_);
+            if (n_pin_slots_ > 0 && (full_pin || batch.fetches[i].is_hot)) {
                 int ps = pick_pin_victim();
                 pin_key_of_[ps] = key;
                 pin_slot_of_[key] = ps;
@@ -435,35 +562,244 @@ void ExpertCache::execute_prefetch(
                 stage_ring_cursor_ = (stage_ring_cursor_ + 1) % MAX_STAGE_SLOTS;
                 dst_ptr = h_stage_ + (size_t)st_idx * slot_bytes_;
             }
-            dma_src[i] = dst_ptr;
             jobs[n_jobs++] = {i, dst_ptr};
         }
     }
 
-    // Parallelize remaining Tier-2 RAM copies & Tier-3 9P preads across 8 worker threads!
+    // TRUE PER-EXPERT PIPELINING: each worker thread copies 1 expert AND IMMEDIATELY kicks off its
+    // cudaMemcpyAsync on copy_stream -> PCIe 3.0 DMA runs IN PARALLEL with CPU memcpy of remaining experts!
     if (n_jobs > 0) {
         parallel_for(n_jobs, [&](int j) {
             int fi = jobs[j].fetch_idx;
             load_expert_to_buf(batch.layer, batch.fetches[fi].exp, jobs[j].dst_pinned);
-        });
-        for (int j = 0; j < n_jobs; ++j) {
-            int fi = jobs[j].fetch_idx;
+            std::lock_guard<std::mutex> lk(dma_submit_mtx_);
             CUDA_CHECK(cudaMemcpyAsync(
                 d_pool_ + (size_t)batch.fetches[fi].gpu_slot * slot_bytes_,
                 jobs[j].dst_pinned,
                 slot_bytes_,
                 cudaMemcpyHostToDevice,
                 copy_stream));
-            stats_.unique_pcie_fetches++;
-            stats_.pcie_bytes += slot_bytes_;
-        }
+        });
+        stats_.unique_pcie_fetches += (uint64_t)n_jobs;
+        stats_.pcie_bytes += (uint64_t)n_jobs * slot_bytes_;
     }
 
     CUDA_CHECK(cudaEventRecord(dma_done_event, copy_stream));
 }
 
+void ExpertCache::start_prefetch_and_coexec_p1(
+        const ResolvedBatch& batch,
+        const block_q8_1* h_x_q8,
+        int K_dim, int inter_dim,
+        cudaStream_t copy_stream,
+        cudaEvent_t  dma_done_event) {
+    int n_f  = (int)batch.fetches.size();
+    int n_cg = (int)batch.cpu_groups.size();
+    coexec_n_jobs_ = 0;
+    coexec_wave1_active_ = false;
+
+    // 1. Fire Tier-1.5 Pinned Zero-Copy DMA hits IMMEDIATELY!
+    for (int i = 0; i < n_f; ++i) {
+        int key = batch.layer * n_experts_ + batch.fetches[i].exp;
+        if (n_pin_slots_ > 0 && pin_slot_of_[key] >= 0) {
+            int ps = pin_slot_of_[key];
+            lru_touch(pin_prev_, pin_next_, pin_lru_head_, pin_lru_tail_, ps);
+            stats_.ram_hits++;
+            const uint8_t* src = h_pin_pool_ + (size_t)ps * slot_bytes_;
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_pool_ + (size_t)batch.fetches[i].gpu_slot * slot_bytes_,
+                src, slot_bytes_, cudaMemcpyHostToDevice, copy_stream));
+            stats_.unique_pcie_fetches++;
+            stats_.pcie_bytes += slot_bytes_;
+        } else {
+            uint8_t* dst_ptr = nullptr;
+            bool full_pin = (n_pin_slots_ >= n_layers_ * n_experts_);
+            if (n_pin_slots_ > 0 && (full_pin || batch.fetches[i].is_hot)) {
+                int ps = pick_pin_victim();
+                pin_key_of_[ps] = key;
+                pin_slot_of_[key] = ps;
+                lru_touch(pin_prev_, pin_next_, pin_lru_head_, pin_lru_tail_, ps);
+                dst_ptr = h_pin_pool_ + (size_t)ps * slot_bytes_;
+            } else {
+                int st_idx = stage_ring_cursor_;
+                stage_ring_cursor_ = (stage_ring_cursor_ + 1) % MAX_STAGE_SLOTS;
+                dst_ptr = h_stage_ + (size_t)st_idx * slot_bytes_;
+            }
+            coexec_jobs_[coexec_n_jobs_++] = {i, dst_ptr};
+        }
+    }
+
+    // 2. Resolve RAM pointers for all n_cg CPU-offloaded experts (99.9% already in Tier-2 RAM!)
+    const auto& s = srcs_[batch.layer];
+    for (int i = 0; i < n_cg; ++i) {
+        uint8_t* fb = h_stage_ + (size_t)((stage_ring_cursor_ + i) % MAX_STAGE_SLOTS) * slot_bytes_;
+        coexec_cg_ptrs_[i] = get_or_load_ram_expert(batch.layer, batch.cpu_groups[i].exp, fb);
+        stats_.cpu_avx2_evals++;
+    }
+
+    // Resize persistent intermediate scratch buffers for Wave 1 -> Wave 2
+    if ((int)coexec_inter_f32_.size() < n_cg * inter_dim) {
+        coexec_inter_f32_.resize((size_t)n_cg * inter_dim);
+    }
+    if ((int)coexec_inter_q8_.size() < n_cg * (inter_dim / 32)) {
+        coexec_inter_q8_.resize((size_t)n_cg * (inter_dim / 32));
+    }
+
+    // 3. ZERO-BUBBLE WAVE 1: Dispatch DMA staging + CPU Phase-1 (gate+up+SiLU) ASYNCHRONOUSLY!
+    //    Main thread waits ONLY until the last DMA staging job records dma_done_event (~0.08 ms!)
+    //    and IMMEDIATELY returns so the caller can enqueue GPU miss_groups while Ryzen finishes P1!
+    constexpr int P1_CHUNKS = 4; // 128 rows/chunk per expert
+    const int n_jobs = coexec_n_jobs_;
+    const int total_p1 = n_jobs + n_cg * P1_CHUNKS;
+    const size_t gate_rb = ggml_row_nbytes(s.gate_type, K_dim);
+    const size_t up_rb   = ggml_row_nbytes(s.up_type,   K_dim);
+    const int nb_x = K_dim / 32;
+    const int rows_p1 = inter_dim / P1_CHUNKS;
+    const bool both_iq4 = (s.gate_type == GGML_TYPE_IQ4_XS && s.up_type == GGML_TYPE_IQ4_XS);
+    const int layer = batch.layer;
+    const GGMLType gtype = s.gate_type;
+    const GGMLType utype = s.up_type;
+
+    if (n_f > 0 && n_jobs == 0) {
+        CUDA_CHECK(cudaEventRecord(dma_done_event, copy_stream));
+    }
+    dma_ready_flag_ = (n_jobs == 0);
+    auto dma_rem = std::make_shared<std::atomic<int>>(n_jobs);
+
+    if (total_p1 > 0) {
+        coexec_wave1_active_ = true;
+        parallel_for_async(total_p1, [this, &batch, h_x_q8, K_dim, inter_dim, copy_stream, dma_done_event,
+                                      n_jobs, gate_rb, up_rb, nb_x, rows_p1, both_iq4, layer, gtype, utype, dma_rem](int tid) {
+            if (tid < n_jobs) {
+                int fi = coexec_jobs_[tid].fetch_idx;
+                load_expert_to_buf(layer, batch.fetches[fi].exp, coexec_jobs_[tid].dst_pinned);
+                bool last_dma = false;
+                {
+                    std::lock_guard<std::mutex> lk(dma_submit_mtx_);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        d_pool_ + (size_t)batch.fetches[fi].gpu_slot * slot_bytes_,
+                        coexec_jobs_[tid].dst_pinned, slot_bytes_, cudaMemcpyHostToDevice, copy_stream));
+                    if (dma_rem->fetch_sub(1) == 1) {
+                        CUDA_CHECK(cudaEventRecord(dma_done_event, copy_stream));
+                        last_dma = true;
+                    }
+                }
+                if (last_dma) {
+                    {
+                        std::lock_guard<std::mutex> rlk(dma_ready_mtx_);
+                        dma_ready_flag_ = true;
+                    }
+                    dma_ready_cv_.notify_one();
+                }
+            } else {
+                int k = tid - n_jobs;
+                int ci = k / P1_CHUNKS;
+                int ch = k % P1_CHUNKS;
+                const auto& cg = batch.cpu_groups[ci];
+                const uint8_t* base = coexec_cg_ptrs_[ci];
+                const block_q8_1* xt = h_x_q8 + (size_t)cg.tok_idx[0] * nb_x;
+                int r0 = ch * rows_p1;
+                int r1 = r0 + rows_p1;
+                float* dst_i = coexec_inter_f32_.data() + (size_t)ci * inter_dim;
+                for (int r = r0; r < r1; ++r) {
+                    float g, u;
+                    if (both_iq4) {
+                        cpu_moe::dot2_iq4_xs_avx2(base + (size_t)r * gate_rb, base + off_up_ + (size_t)r * up_rb, xt, K_dim, g, u);
+                    } else {
+                        g = cpu_moe::dot_row_avx2(gtype, base + (size_t)r * gate_rb, xt, K_dim);
+                        u = cpu_moe::dot_row_avx2(utype, base + off_up_ + (size_t)r * up_rb, xt, K_dim);
+                    }
+                    dst_i[r] = (g / (1.0f + std::exp(-g))) * u;
+                }
+            }
+        });
+    }
+
+    stats_.unique_pcie_fetches += (uint64_t)n_jobs;
+    stats_.pcie_bytes += (uint64_t)n_jobs * slot_bytes_;
+
+    // Wait ONLY until all DMA H2D calls & dma_done_event are recorded (workers keep crunching CPU P1!)
+    if (n_jobs > 0) {
+        std::unique_lock<std::mutex> rlk(dma_ready_mtx_);
+        dma_ready_cv_.wait(rlk, [&]() { return dma_ready_flag_; });
+    }
+}
+
+void ExpertCache::finish_coexec_p2(
+        const ResolvedBatch& batch,
+        int inter_dim, int D_dim,
+        float* h_cpu_out) {
+    if (coexec_wave1_active_) {
+        wait_workers();
+        coexec_wave1_active_ = false;
+    }
+    int n_cg = (int)batch.cpu_groups.size();
+    if (n_cg == 0) return;
+
+    const auto& s = srcs_[batch.layer];
+    const size_t down_rb = ggml_row_nbytes(s.down_type, inter_dim);
+    const int nb_i = inter_dim / 32;
+
+    // Vectorized AVX2 quantize of all n_cg intermediates (~1 us total!)
+    cpu_moe::quantize_f32_to_q8_1_cpu(coexec_inter_f32_.data(), coexec_inter_q8_.data(), n_cg, inter_dim);
+
+    // Wave 2: Parallelize Phase-2 (down_proj) across D_dim (8 row-chunks, 2-row shared-X Q4_K fast path!)
+    constexpr int P2_CHUNKS = 8;
+    const int rows_p2 = D_dim / P2_CHUNKS;
+    const bool is_q4k = (s.down_type == GGML_TYPE_Q4_K);
+    parallel_for(P2_CHUNKS, [&](int ch) {
+        int r0 = ch * rows_p2;
+        int r1 = r0 + rows_p2;
+        for (int ci = 0; ci < n_cg; ++ci) {
+            const auto& cg = batch.cpu_groups[ci];
+            const uint8_t* down_base = coexec_cg_ptrs_[ci] + off_down_;
+            const block_q8_1* iq = coexec_inter_q8_.data() + (size_t)ci * nb_i;
+            float* out_tok = h_cpu_out + (size_t)cg.tok_idx[0] * D_dim;
+            float w = cg.weight[0];
+            if (is_q4k) {
+                for (int r = r0; r < r1; r += 2) {
+                    float v0, v1;
+                    cpu_moe::dot2_q4_K_avx2(down_base + (size_t)r * down_rb,
+                                            down_base + (size_t)(r + 1) * down_rb, iq, inter_dim, v0, v1);
+                    out_tok[r + 0] += v0 * w;
+                    out_tok[r + 1] += v1 * w;
+                }
+            } else {
+                for (int r = r0; r < r1; ++r) {
+                    out_tok[r] += cpu_moe::dot_row_avx2(s.down_type, down_base + (size_t)r * down_rb, iq, inter_dim) * w;
+                }
+            }
+        }
+    });
+}
+
+void ExpertCache::execute_prefetch_and_coexec(
+        const ResolvedBatch& batch,
+        const block_q8_1* h_x_q8,
+        int K_dim, int inter_dim, int D_dim,
+        float* h_cpu_out,
+        cudaStream_t copy_stream,
+        cudaEvent_t  dma_done_event) {
+    if (batch.cpu_groups.empty()) {
+        if (!batch.fetches.empty()) execute_prefetch(batch, copy_stream, dma_done_event);
+        return;
+    }
+    start_prefetch_and_coexec_p1(batch, h_x_q8, K_dim, inter_dim, copy_stream, dma_done_event);
+    finish_coexec_p2(batch, inter_dim, D_dim, h_cpu_out);
+}
+
 const uint8_t* ExpertCache::get_or_load_ram_expert(int layer, int exp, uint8_t* fallback_buf) {
     int key = layer * n_experts_ + exp;
+    // Check Tier-1.5 Pinned RAM first (handles bare-metal 100%-pinned Linux seamlessly!)
+    if (n_pin_slots_ > 0) {
+        std::lock_guard<std::mutex> lk(ram_lru_mtx_);
+        int ps = pin_slot_of_[key];
+        if (ps >= 0) {
+            stats_.ram_hits++;
+            lru_touch(pin_prev_, pin_next_, pin_lru_head_, pin_lru_tail_, ps);
+            return h_pin_pool_ + (size_t)ps * slot_bytes_;
+        }
+    }
     if (n_ram_slots_ > 0) {
         std::lock_guard<std::mutex> lk(ram_lru_mtx_);
         int rs = ram_slot_of_[key];
@@ -473,24 +809,32 @@ const uint8_t* ExpertCache::get_or_load_ram_expert(int layer, int exp, uint8_t* 
             return h_ram_pool_ + (size_t)rs * slot_bytes_;
         }
     }
-    // Tier-3 disk read directly into a newly allocated Tier-2 RAM slot (zero extra copy!)
+    // Tier-3 disk read directly into Tier-2 RAM (or Tier-1.5 Pinned when Tier-1.5 owns 100% of experts!)
     const auto& s = srcs_[layer];
-    int dst_rs = -1;
-    if (n_ram_slots_ > 0) {
-        std::lock_guard<std::mutex> lk(ram_lru_mtx_);
-        dst_rs = pick_ram_victim();
-        ram_key_of_[dst_rs] = key;
-        ram_slot_of_[key] = dst_rs;
-        lru_touch(ram_prev_, ram_next_, ram_lru_head_, ram_lru_tail_, dst_rs);
-        stats_.disk_reads++;
-    } else {
+    uint8_t* dst = fallback_buf;
+    {
         std::lock_guard<std::mutex> lk(ram_lru_mtx_);
         stats_.disk_reads++;
+        if (n_ram_slots_ > 0) {
+            int dst_rs = pick_ram_victim();
+            ram_key_of_[dst_rs] = key;
+            ram_slot_of_[key] = dst_rs;
+            lru_touch(ram_prev_, ram_next_, ram_lru_head_, ram_lru_tail_, dst_rs);
+            dst = h_ram_pool_ + (size_t)dst_rs * slot_bytes_;
+        } else if (n_pin_slots_ > 0) {
+            int dst_ps = pick_pin_victim();
+            pin_key_of_[dst_ps] = key;
+            pin_slot_of_[key] = dst_ps;
+            lru_touch(pin_prev_, pin_next_, pin_lru_head_, pin_lru_tail_, dst_ps);
+            dst = h_pin_pool_ + (size_t)dst_ps * slot_bytes_;
+        }
     }
-    uint8_t* dst = (dst_rs >= 0) ? (h_ram_pool_ + (size_t)dst_rs * slot_bytes_) : fallback_buf;
     gguf_->read_tensor_slice(*s.gate_ti, (size_t)exp * s.gate_exp_bytes, dst,             s.gate_exp_bytes);
     gguf_->read_tensor_slice(*s.up_ti,   (size_t)exp * s.up_exp_bytes,   dst + off_up_,   s.up_exp_bytes);
     gguf_->read_tensor_slice(*s.down_ti, (size_t)exp * s.down_exp_bytes, dst + off_down_, s.down_exp_bytes);
+    gguf_->drop_slice_page_cache(*s.gate_ti, (size_t)exp * s.gate_exp_bytes, s.gate_exp_bytes);
+    gguf_->drop_slice_page_cache(*s.up_ti,   (size_t)exp * s.up_exp_bytes,   s.up_exp_bytes);
+    gguf_->drop_slice_page_cache(*s.down_ti, (size_t)exp * s.down_exp_bytes, s.down_exp_bytes);
     return dst;
 }
 
@@ -505,9 +849,17 @@ void ExpertCache::plan_batch_hybrid(
     out.miss_groups.clear();
     out.fetches.clear();
     out.cpu_groups.clear();
+    out.gpu_slot_mask = ~0ULL;
     out.layer = layer;
 
     cur_epoch_++;
+
+    // Periodic frequency aging (same as streaming 4-way Aging-LFU!)
+    freq_age_counter_ += (uint64_t)(M * K);
+    if (freq_age_counter_ >= 262144ULL) {
+        freq_age_counter_ = 0;
+        for (auto& fv : freq_) fv = (fv + 1u) >> 1;
+    }
 
     int16_t hit_gidx[256];
     int16_t cpu_gidx[256];
@@ -536,9 +888,11 @@ void ExpertCache::plan_batch_hybrid(
                 auto& grp = out.hit_groups[gi];
                 grp.tok_idx[grp.n_toks] = m;
                 grp.weight[grp.n_toks]  = w;
+                grp.slot_k[grp.n_toks]  = (uint8_t)k;
                 grp.n_toks++;
             } else {
                 stats_.gpu_misses++;
+                out.gpu_slot_mask &= ~(1ULL << (m * K + k));
                 int16_t gi = cpu_gidx[exp];
                 if (gi < 0) {
                     gi = (int16_t)out.cpu_groups.size();
@@ -548,21 +902,35 @@ void ExpertCache::plan_batch_hybrid(
                     cg.n_toks = 0;
                     cg.promote_gpu_slot = -1;
 
-                    // LFU-protected admission: promote to GPU VRAM if slot is empty OR freq >= thresh
-                    // AND beats the LRU victim's frequency (protects genuinely hot experts!)
-                    int cand = gpu_lru_tail_;
-                    while (cand >= 0 && gpu_epoch_[cand] == cur_epoch_) cand = gpu_prev_[cand];
-                    if (cand >= 0) {
-                        int old_key = gpu_key_of_[cand];
+                    // 4-Way Sampled Aging-LFU admission: pick coldest victim among 4 LRU tail candidates!
+                    int32_t best_cand = -1;
+                    uint32_t best_vf = UINT32_MAX;
+                    int32_t s = gpu_lru_tail_;
+                    int sampled = 0;
+                    while (s >= 0 && sampled < 4) {
+                        if (gpu_epoch_[s] != cur_epoch_) {
+                            int32_t ok = gpu_key_of_[s];
+                            uint32_t vf = (ok < 0) ? 0u : freq_[ok];
+                            if (vf < best_vf) {
+                                best_vf = vf;
+                                best_cand = s;
+                                if (vf == 0u) break;
+                            }
+                            sampled++;
+                        }
+                        s = gpu_prev_[s];
+                    }
+                    if (best_cand >= 0) {
+                        int old_key = gpu_key_of_[best_cand];
                         bool is_empty = (old_key < 0);
-                        bool hotter = is_empty || (f >= lfu_promote_thresh && f >= freq_[old_key]);
+                        bool hotter = is_empty || (f >= lfu_promote_thresh && f >= best_vf);
                         if (hotter) {
                             if (old_key >= 0) gpu_slot_of_[old_key] = -1;
-                            gpu_key_of_[cand] = key;
-                            gpu_slot_of_[key] = cand;
-                            gpu_epoch_[cand] = cur_epoch_;
-                            lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, cand);
-                            cg.promote_gpu_slot = cand;
+                            gpu_key_of_[best_cand] = key;
+                            gpu_slot_of_[key] = best_cand;
+                            gpu_epoch_[best_cand] = cur_epoch_;
+                            lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, best_cand);
+                            cg.promote_gpu_slot = best_cand;
                         }
                     }
                     out.cpu_groups.push_back(cg);
@@ -570,6 +938,7 @@ void ExpertCache::plan_batch_hybrid(
                 auto& cg = out.cpu_groups[gi];
                 cg.tok_idx[cg.n_toks] = m;
                 cg.weight[cg.n_toks]  = w;
+                cg.slot_k[cg.n_toks]  = (uint8_t)k;
                 cg.n_toks++;
             }
         }
@@ -588,28 +957,47 @@ void ExpertCache::execute_cpu_misses_avx2(
         int K_dim, int inter_dim, int D_dim,
         float* h_cpu_out,
         cudaStream_t copy_stream) {
-    if (batch.cpu_groups.empty()) return;
+    int n_cg = (int)batch.cpu_groups.size();
+    if (n_cg == 0) return;
 
     const auto& s = srcs_[batch.layer];
-    auto pfor = [&](int n_tasks, const std::function<void(int)>& fn) {
-        parallel_for(n_tasks, fn);
-    };
 
-    // Prefetch any Tier-3 disk misses into Tier-2 RAM in parallel first!
-    int n_cg = (int)batch.cpu_groups.size();
-    const uint8_t* ptrs[64];
-    parallel_for(n_cg, [&](int i) {
-        uint8_t* fb = h_stage_ + (size_t)(i % MAX_STAGE_SLOTS) * slot_bytes_;
-        ptrs[i] = get_or_load_ram_expert(batch.layer, batch.cpu_groups[i].exp, fb);
-    });
+    // Fast lock-free scan of Tier-1.5 Pinned + Tier-2 RAM first (zero worker barrier & zero mutex contention on warm steps!);
+    // only spawn parallel disk I/O for the rare Tier-3 misses!
+    int disk_miss_idx[64];
+    int n_disk_miss = 0;
+    for (int i = 0; i < n_cg; ++i) {
+        int key = batch.layer * n_experts_ + batch.cpu_groups[i].exp;
+        if (n_pin_slots_ > 0 && pin_slot_of_[key] >= 0) {
+            int ps = pin_slot_of_[key];
+            stats_.ram_hits++;
+            lru_touch(pin_prev_, pin_next_, pin_lru_head_, pin_lru_tail_, ps);
+            coexec_cg_ptrs_[i] = h_pin_pool_ + (size_t)ps * slot_bytes_;
+        } else if (n_ram_slots_ > 0 && ram_slot_of_[key] >= 0) {
+            int rs = ram_slot_of_[key];
+            stats_.ram_hits++;
+            lru_touch(ram_prev_, ram_next_, ram_lru_head_, ram_lru_tail_, rs);
+            coexec_cg_ptrs_[i] = h_ram_pool_ + (size_t)rs * slot_bytes_;
+        } else {
+            disk_miss_idx[n_disk_miss++] = i;
+        }
+    }
+    if (n_disk_miss > 0) {
+        parallel_for(n_disk_miss, [&](int j) {
+            int i = disk_miss_idx[j];
+            uint8_t* fb = h_stage_ + (size_t)(i % MAX_STAGE_SLOTS) * slot_bytes_;
+            coexec_cg_ptrs_[i] = get_or_load_ram_expert(batch.layer, batch.cpu_groups[i].exp, fb);
+        });
+    }
 
-    // Compute each missed expert across ALL 8 Ryzen AVX2 cores directly in RAM!
+    // Kick off any background LFU GPU promotions asynchronously + compute pair offsets
+    int pair_base[64];
+    int total_pairs = 0;
     for (int i = 0; i < n_cg; ++i) {
         const auto& cg = batch.cpu_groups[i];
-        const uint8_t* base = ptrs[i];
+        pair_base[i] = total_pairs;
+        total_pairs += cg.n_toks;
         stats_.cpu_avx2_evals++;
-
-        // Kick off background async promotion to GPU VRAM if LFU-admitted (race-free staging ring!)
         if (cg.promote_gpu_slot >= 0 && copy_stream != nullptr) {
             if (stage_in_flight_ >= MAX_STAGE_SLOTS - 2) {
                 CUDA_CHECK(cudaStreamSynchronize(copy_stream));
@@ -619,21 +1007,106 @@ void ExpertCache::execute_cpu_misses_avx2(
             stage_ring_cursor_ = (stage_ring_cursor_ + 1) % MAX_STAGE_SLOTS;
             stage_in_flight_++;
             uint8_t* st = h_stage_ + (size_t)st_idx * slot_bytes_;
-            std::memcpy(st, base, slot_bytes_);
+            std::memcpy(st, coexec_cg_ptrs_[i], slot_bytes_);
             CUDA_CHECK(cudaMemcpyAsync(
                 d_pool_ + (size_t)cg.promote_gpu_slot * slot_bytes_,
                 st, slot_bytes_, cudaMemcpyHostToDevice, copy_stream));
             stats_.unique_pcie_fetches++;
             stats_.pcie_bytes += slot_bytes_;
         }
-
-        cpu_moe::run_expert_avx2(
-            base,             s.gate_type,
-            base + off_up_,   s.up_type,
-            base + off_down_, s.down_type,
-            h_x_q8, cg.tok_idx, cg.weight, cg.n_toks,
-            K_dim, inter_dim, D_dim, h_cpu_out, pfor);
     }
+
+    if ((int)coexec_inter_f32_.size() < total_pairs * inter_dim) {
+        coexec_inter_f32_.resize((size_t)total_pairs * inter_dim);
+    }
+    if ((int)coexec_inter_q8_.size() < total_pairs * (inter_dim / 32)) {
+        coexec_inter_q8_.resize((size_t)total_pairs * (inter_dim / 32));
+    }
+
+    // Batched 2-Wave Multi-Expert Unpack-Once AVX2 (ONLY 2 parallel_for barriers across ALL n_cg experts!)
+    const int p1_chunks = (n_cg <= 2) ? 8 : 4; // keep all 8 physical Ryzen cores busy even for 1-2 misses!
+    const size_t gate_rb = ggml_row_nbytes(s.gate_type, K_dim);
+    const size_t up_rb   = ggml_row_nbytes(s.up_type,   K_dim);
+    const size_t down_rb = ggml_row_nbytes(s.down_type, inter_dim);
+    const int nb_x = K_dim / 32;
+    const int nb_i = inter_dim / 32;
+    const int rows_p1 = inter_dim / p1_chunks;
+    const bool both_iq4 = (s.gate_type == GGML_TYPE_IQ4_XS && s.up_type == GGML_TYPE_IQ4_XS);
+    const bool is_q4k   = (s.down_type == GGML_TYPE_Q4_K);
+
+    parallel_for(n_cg * p1_chunks, [&](int k) {
+        int ci = k / p1_chunks;
+        int ch = k % p1_chunks;
+        const auto& cg = batch.cpu_groups[ci];
+        const uint8_t* base = coexec_cg_ptrs_[ci];
+        int r0 = ch * rows_p1;
+        int r1 = r0 + rows_p1;
+        int pb = pair_base[ci];
+        if (both_iq4) {
+            float gv[8], uv[8];
+            for (int r = r0; r < r1; ++r) {
+                cpu_moe::dot2_iq4_xs_multi_avx2(
+                    base + (size_t)r * gate_rb, base + off_up_ + (size_t)r * up_rb,
+                    h_x_q8, cg.tok_idx, cg.n_toks, nb_x, K_dim, gv, uv);
+                for (int t = 0; t < cg.n_toks; ++t) {
+                    float g = gv[t];
+                    coexec_inter_f32_[(size_t)(pb + t) * inter_dim + r] = (g / (1.0f + std::exp(-g))) * uv[t];
+                }
+            }
+        } else {
+            for (int r = r0; r < r1; ++r) {
+                const uint8_t* gw = base + (size_t)r * gate_rb;
+                const uint8_t* uw = base + off_up_ + (size_t)r * up_rb;
+                for (int t = 0; t < cg.n_toks; ++t) {
+                    const block_q8_1* xt = h_x_q8 + (size_t)cg.tok_idx[t] * nb_x;
+                    float g = cpu_moe::dot_row_avx2(s.gate_type, gw, xt, K_dim);
+                    float u = cpu_moe::dot_row_avx2(s.up_type,   uw, xt, K_dim);
+                    coexec_inter_f32_[(size_t)(pb + t) * inter_dim + r] = (g / (1.0f + std::exp(-g))) * u;
+                }
+            }
+        }
+    });
+
+    cpu_moe::quantize_f32_to_q8_1_cpu(coexec_inter_f32_.data(), coexec_inter_q8_.data(), total_pairs, inter_dim);
+
+    constexpr int P2_CHUNKS = 8;
+    const int rows_p2 = D_dim / P2_CHUNKS;
+    parallel_for(P2_CHUNKS, [&](int ch) {
+        int r0 = ch * rows_p2;
+        int r1 = r0 + rows_p2;
+        for (int ci = 0; ci < n_cg; ++ci) {
+            const auto& cg = batch.cpu_groups[ci];
+            const uint8_t* down_base = coexec_cg_ptrs_[ci] + off_down_;
+            const block_q8_1* iq_base = coexec_inter_q8_.data() + (size_t)pair_base[ci] * nb_i;
+            if (is_q4k && cg.n_toks == 1) {
+                float* out_tok = h_cpu_out + (size_t)cg.tok_idx[0] * D_dim;
+                float w = cg.weight[0];
+                for (int r = r0; r < r1; r += 2) {
+                    float v0, v1;
+                    cpu_moe::dot2_q4_K_avx2(down_base + (size_t)r * down_rb,
+                                            down_base + (size_t)(r + 1) * down_rb, iq_base, inter_dim, v0, v1);
+                    out_tok[r + 0] += v0 * w;
+                    out_tok[r + 1] += v1 * w;
+                }
+            } else if (is_q4k) {
+                float vals[8];
+                for (int r = r0; r < r1; ++r) {
+                    cpu_moe::dot_q4_K_multi_avx2(down_base + (size_t)r * down_rb, iq_base, cg.n_toks, nb_i, inter_dim, vals);
+                    for (int t = 0; t < cg.n_toks; ++t) {
+                        h_cpu_out[(size_t)cg.tok_idx[t] * D_dim + r] += vals[t] * cg.weight[t];
+                    }
+                }
+            } else {
+                for (int r = r0; r < r1; ++r) {
+                    const uint8_t* dw = down_base + (size_t)r * down_rb;
+                    for (int t = 0; t < cg.n_toks; ++t) {
+                        float v = cpu_moe::dot_row_avx2(s.down_type, dw, iq_base + (size_t)t * nb_i, inter_dim);
+                        h_cpu_out[(size_t)cg.tok_idx[t] * D_dim + r] += v * cg.weight[t];
+                    }
+                }
+            }
+        }
+    });
 }
 
 bool ExpertCache::save_freq_profile(const std::string& path) const {

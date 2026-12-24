@@ -297,6 +297,13 @@ void GGUFFile::drop_page_cache(const GGUFTensorInfo& ti) const {
     }
 }
 
+void GGUFFile::drop_slice_page_cache(const GGUFTensorInfo& ti, size_t byte_offset, size_t nbytes) const {
+    const auto& sh = shards[ti.shard_idx];
+    if (sh.mapped || sh.fd < 0) return;
+    uint64_t off = sh.data_offset + ti.offset + byte_offset;
+    posix_fadvise(sh.fd, (off_t)off, (off_t)nbytes, POSIX_FADV_DONTNEED);
+}
+
 uint32_t GGUFFile::get_u32(const std::string& k, uint32_t def) const {
     auto it = kv_u32.find(k);
     return it == kv_u32.end() ? def : it->second;
