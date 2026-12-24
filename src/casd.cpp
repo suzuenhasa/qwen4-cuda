@@ -25,7 +25,7 @@ void CacheAwareSpecController::configure(bool hybrid_mode, double slot_mb, doubl
     theta0_[1] = c_ram;
     theta0_[2] = c_disk;
     c_tok_     = (pin_ratio_ > 0.5) ? 0.8 : 1.0;
-    tile2_ms_  = (pin_ratio_ > 0.5) ? 4.5 : 6.0;
+    tile2_ms_  = (pin_ratio_ > 0.5) ? 1.0 : 1.5;
 
     // Gentle ridge priors (~2% of steady-state Gram variance at lam=0.96):
     // guarantees strict SPD stability when u_disk==0 without biasing converged slopes!

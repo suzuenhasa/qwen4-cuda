@@ -870,6 +870,111 @@ static bool test_v12_casd_controller() {
     return ok;
 }
 
+static bool test_v13_typed_moe_and_imma() {
+    bool all_ok = true;
+    // 1. Verify Turing sm_75 IMMA (mma.sync.m8n8k16) across M=6,7,8,12 and non-aligned N!
+    for (GGMLType t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int M : {6, 7, 8, 12}) {
+            all_ok &= test_quant_matmul(t, M, 100, 1024);
+        }
+    }
+    for (int M : {7, 8, 12}) {
+        all_ok &= test_quant_matmul(GGML_TYPE_Q8_0, M, 1088, 1024);
+    }
+
+    // 2. Verify ALL 7 zero-spill SMEM-grid typed MoE Gate+Up & Down kernels at n_toks = 1, 2, 6 vs CPU AVX2!
+    const int M = 6, K = 2048, inter = 512, D = 2048;
+    std::mt19937 rng(13000);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> f_dist(-1.0f, 1.0f);
+
+    struct MoECase { GGMLType gu_type; GGMLType dn_type; int n_toks; };
+    MoECase cases[] = {
+        {GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ2_S,   1},
+        {GGML_TYPE_IQ2_S,   GGML_TYPE_IQ3_XXS, 2},
+        {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, 6},
+        {GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ2_XS,  4},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,   3},
+        {GGML_TYPE_IQ3_S,   GGML_TYPE_IQ4_XS,  2},
+        {GGML_TYPE_IQ4_XS,  GGML_TYPE_Q4_K,    1},
+        {GGML_TYPE_IQ4_XS,  GGML_TYPE_Q4_K,    6},
+    };
+
+    for (const auto& cs : cases) {
+        size_t g_rb = ggml_row_nbytes(cs.gu_type, K);
+        size_t d_rb = ggml_row_nbytes(cs.dn_type, inter);
+        std::vector<uint8_t> hg(g_rb * inter), hu(g_rb * inter), hd(d_rb * D);
+        for (auto& b : hg) b = (uint8_t)byte_dist(rng);
+        for (auto& b : hu) b = (uint8_t)byte_dist(rng);
+        for (auto& b : hd) b = (uint8_t)byte_dist(rng);
+        auto init_scales = [&](std::vector<uint8_t>& buf, GGMLType t) {
+            size_t bsz = ggml_type_byte_size(t);
+            uint16_t d1 = f32_to_f16_host(0.01f);
+            uint16_t d2 = f32_to_f16_host(0.008f);
+            for (size_t off = 0; off < buf.size(); off += bsz) {
+                std::memcpy(buf.data() + off, &d1, 2);
+                if (t == GGML_TYPE_Q4_K) std::memcpy(buf.data() + off + 2, &d2, 2);
+            }
+        };
+        init_scales(hg, cs.gu_type);
+        init_scales(hu, cs.gu_type);
+        init_scales(hd, cs.dn_type);
+
+        std::vector<float> hx(M * K);
+        for (auto& v : hx) v = f_dist(rng);
+        std::vector<block_q8_1> xq_cpu(M * (K / 32));
+        cpu_moe::quantize_f32_to_q8_1_cpu(hx.data(), xq_cpu.data(), M, K);
+
+        int32_t ti[6] = {0, 5, 2, 4, 1, 3};
+        float   wt[6] = {0.30f, 0.25f, 0.20f, 0.15f, 0.10f, 0.05f};
+        std::vector<float> ref_out(M * D, 0.0f);
+        cpu_moe::run_expert_avx2(hg.data(), cs.gu_type, hu.data(), cs.gu_type, hd.data(), cs.dn_type,
+                                 xq_cpu.data(), ti, wt, cs.n_toks, K, inter, D, ref_out.data(),
+                                 [](int n, const std::function<void(int)>& fn){ for (int i = 0; i < n; ++i) fn(i); });
+
+        uint8_t *dg, *du, *dd;
+        float *dx, *dpart;
+        block_q8_1 *dxq, *diq;
+        ExpertGroupTask* dgrp;
+        CUDA_CHECK(cudaMalloc(&dg, hg.size())); CUDA_CHECK(cudaMemcpy(dg, hg.data(), hg.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&du, hu.size())); CUDA_CHECK(cudaMemcpy(du, hu.data(), hu.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dd, hd.size())); CUDA_CHECK(cudaMemcpy(dd, hd.data(), hd.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dx, hx.size() * 4)); CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dxq, (size_t)M * (K / 32) * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&diq, (size_t)cs.n_toks * (inter / 32) * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&dpart, (size_t)M * 8 * D * 4));
+        CUDA_CHECK(cudaMemset(dpart, 0, (size_t)M * 8 * D * 4));
+        CUDA_CHECK(cudaMalloc(&dgrp, sizeof(ExpertGroupTask)));
+
+        ExpertGroupTask grp{};
+        grp.gate_ptr = dg; grp.up_ptr = du; grp.down_ptr = dd;
+        grp.gate_type = cs.gu_type; grp.up_type = cs.gu_type; grp.down_type = cs.dn_type;
+        grp.n_toks = cs.n_toks; grp.inter_base = 0;
+        for (int i = 0; i < cs.n_toks; ++i) { grp.tok_idx[i] = ti[i]; grp.weight[i] = wt[i]; grp.slot_k[i] = (uint8_t)(i & 7); }
+        CUDA_CHECK(cudaMemcpy(dgrp, &grp, sizeof(grp), cudaMemcpyHostToDevice));
+
+        q4k::quantize_f32_to_q8_1(dx, dxq, M, K, 0);
+        q4k::moe_batched_gate_up_silu_q8(dgrp, 1, nullptr, dxq, diq, K, inter, 0, cs.gu_type, cs.gu_type);
+        q4k::moe_batched_down_part(dgrp, 1, nullptr, diq, dpart, inter, D, 8, 0, cs.dn_type);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> hpart(M * 8 * D);
+        CUDA_CHECK(cudaMemcpy(hpart.data(), dpart, hpart.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<float> got_out(M * D, 0.0f);
+        for (int i = 0; i < cs.n_toks; ++i) {
+            std::memcpy(got_out.data() + ti[i] * D, hpart.data() + (ti[i] * 8 + (i & 7)) * D, D * 4);
+        }
+        cudaFree(dg); cudaFree(du); cudaFree(dd); cudaFree(dx); cudaFree(dxq); cudaFree(diq); cudaFree(dpart); cudaFree(dgrp);
+
+        float rel = rel_l2_err(ref_out, got_out);
+        bool ok_c = (rel < 0.005f);
+        all_ok &= ok_c;
+        std::printf("  [v13 Typed MoE %-7s/%-7s T=%d] rel_L2 = %.6f -> %s\n",
+                    ggml_type_name(cs.gu_type), ggml_type_name(cs.dn_type), cs.n_toks, rel, ok_c ? "PASS" : "FAIL");
+    }
+    return all_ok;
+}
+
 int main() {
     std::printf("=== qwen4-cuda Kernel Mathematical Verification Suite ===\n");
     bool all_ok = true;
@@ -901,6 +1006,7 @@ int main() {
     all_ok &= test_v95_multi_avx2_unpack_once();
     all_ok &= test_v11_iq_multi_and_moe();
     all_ok &= test_v12_casd_controller();
+    all_ok &= test_v13_typed_moe_and_imma();
 
     std::printf("=== RESULT: %s ===\n", all_ok ? "ALL TESTS PASSED!" : "FAILURE DETECTED!");
     return all_ok ? 0 : 1;

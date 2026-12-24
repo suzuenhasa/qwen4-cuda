@@ -862,9 +862,11 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
 
         int max_g = M * cfg_.n_experts_used;
         q4k::moe_batched_gate_up_silu_q8(d_hit_groups_, max_g, d_n_groups_, d_x_q8_, d_moe_inter_q8_,
-                                         cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
+                                         cfg_.hidden_size, cfg_.moe_inter, compute_stream_,
+                                         lsrc.gate_type, lsrc.up_type);
         q4k::moe_batched_down_part(d_hit_groups_, max_g, d_n_groups_, d_moe_inter_q8_, d_moe_part_,
-                                   cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
+                                   cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_,
+                                   lsrc.down_type);
         q4k::moe_reduce_shexp(d_moe_part_, d_sh_out_, d_sh_scalar_, nullptr, ~0ULL,
                               d_out, M, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
         if (profile_active_) {
@@ -969,15 +971,18 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
     }
 
     // 5. Launch ALL GPU-resident HIT expert groups on compute_stream (448 GB/s GDDR6, ZERO atomicAdd!)
+    const auto& lsrc = ecache.layer_src(cache_layer);
     int n_hits = (int)resolved_batch_.hit_groups.size();
     if (n_hits > 0) {
         std::memcpy(h_hit_groups_, resolved_batch_.hit_groups.data(), (size_t)n_hits * sizeof(ExpertGroupTask));
         CUDA_CHECK(cudaMemcpyAsync(d_hit_groups_, h_hit_groups_, (size_t)n_hits * sizeof(ExpertGroupTask),
                                    cudaMemcpyHostToDevice, compute_stream_));
         q4k::moe_batched_gate_up_silu_q8(d_hit_groups_, n_hits, nullptr, d_x_q8_, d_moe_inter_q8_,
-                                         cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
+                                         cfg_.hidden_size, cfg_.moe_inter, compute_stream_,
+                                         lsrc.gate_type, lsrc.up_type);
         q4k::moe_batched_down_part(d_hit_groups_, n_hits, nullptr, d_moe_inter_q8_, d_moe_part_,
-                                   cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
+                                   cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_,
+                                   lsrc.down_type);
     }
     if (profile_active_) {
         CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
@@ -1045,9 +1050,11 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
                 CUDA_CHECK(cudaMemcpyAsync(d_miss_groups_, h_miss_groups_, (size_t)n_misses * sizeof(ExpertGroupTask),
                                            cudaMemcpyHostToDevice, compute_stream_));
                 q4k::moe_batched_gate_up_silu_q8(d_miss_groups_, n_misses, nullptr, d_x_q8_, d_moe_inter_q8_,
-                                                 cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
+                                                 cfg_.hidden_size, cfg_.moe_inter, compute_stream_,
+                                                 lsrc.gate_type, lsrc.up_type);
                 q4k::moe_batched_down_part(d_miss_groups_, n_misses, nullptr, d_moe_inter_q8_, d_moe_part_,
-                                           cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
+                                           cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_,
+                                           lsrc.down_type);
             }
 
             // Finish CPU Phase-1 + Phase-2 while GPU crunches hit_groups + PCIe DMA + miss_groups!
@@ -1078,9 +1085,11 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
                 CUDA_CHECK(cudaMemcpyAsync(d_miss_groups_, h_miss_groups_, (size_t)n_misses * sizeof(ExpertGroupTask),
                                            cudaMemcpyHostToDevice, compute_stream_));
                 q4k::moe_batched_gate_up_silu_q8(d_miss_groups_, n_misses, nullptr, d_x_q8_, d_moe_inter_q8_,
-                                                 cfg_.hidden_size, cfg_.moe_inter, compute_stream_);
+                                                 cfg_.hidden_size, cfg_.moe_inter, compute_stream_,
+                                                 lsrc.gate_type, lsrc.up_type);
                 q4k::moe_batched_down_part(d_miss_groups_, n_misses, nullptr, d_moe_inter_q8_, d_moe_part_,
-                                           cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_);
+                                           cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, compute_stream_,
+                                           lsrc.down_type);
             }
             q4k::moe_reduce_shexp(d_moe_part_, d_sh_out_, d_sh_scalar_, nullptr,
                                   resolved_batch_.gpu_slot_mask, d_out, M, cfg_.hidden_size,

@@ -299,6 +299,7 @@ void moe_build_vram_groups_gpu(
     int M, int K, cudaStream_t stream);
 
 // Batched MoE Phase 1 & 2 supporting optional GPU-side `d_n_groups` pointer (nullptr -> use host n_groups)
+// Passing known_gate_type / known_up_type / known_down_type dispatches zero-spill SMEM-grid typed kernels!
 void moe_batched_gate_up_silu_q8(
     const ExpertGroupTask* d_groups,
     int                    max_groups,
@@ -307,7 +308,9 @@ void moe_batched_gate_up_silu_q8(
     block_q8_1*            inter_q8,     // [total_pairs, inter/32]
     int                    K,            // 2048
     int                    inter,        // 512
-    cudaStream_t           stream);
+    cudaStream_t           stream,
+    GGMLType               known_gate_type = GGML_TYPE_F32,
+    GGMLType               known_up_type   = GGML_TYPE_F32);
 
 void moe_batched_down_accum(
     const ExpertGroupTask* d_groups,
@@ -330,7 +333,8 @@ void moe_batched_down_part(
     int                    inter,        // 512
     int                    D,            // 2048
     int                    K_experts,    // 8
-    cudaStream_t           stream);
+    cudaStream_t           stream,
+    GGMLType               known_down_type = GGML_TYPE_F32);
 
 // Fused Deterministic Epilogue: out[m,d] = shexp[m,d]*sigmoid(sh_gate[m]) + sum_{k=0..7} part[m,k,d] (+ cpu_out[m,d])
 // Bit (m*8 + k) of gpu_mask_packed selects whether GPU wrote part[m,k] (zero cudaMemset needed!)

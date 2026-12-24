@@ -105,9 +105,9 @@ private:
     double pin_ratio_    = 0.1;
 
     // Physical prior & learned latency parameters: theta = [T0, c_ram, c_disk]
-    double c_tok_        = 1.0;  // marginal GPU compute per extra token within TILE_M=4 pass (ms)
+    double c_tok_        = 1.0;  // marginal GPU compute per extra token within M=1..8 pass (ms)
     double k0_save_ms_   = 0.8;  // savings when k=0 skips snapshot/replay + multi-row LM head (ms)
-    double tile2_ms_     = 5.5;  // SmemBCF TILE_M=4 second weight-read pass jump when M>=5 (k>=4)
+    double tile2_ms_     = 1.5;  // small residual jump for M>=5 after Turing IMMA eliminates TILE_M=4 pass cliff
     double theta0_[3]    = {30.0, 0.35, 1.50};
     double theta_[3]     = {30.0, 0.35, 1.50};
     double lambda0_[3]   = {0.25, 2500.0, 400.0}; // prior precision weights on (T0, c_ram, c_disk)
