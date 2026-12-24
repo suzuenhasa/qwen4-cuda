@@ -9,6 +9,7 @@
 #include <memory>
 #include <unordered_map>
 #include <immintrin.h>
+#include <unistd.h>
 
 ExpertCache::~ExpertCache() {
     stop_workers();
@@ -194,13 +195,15 @@ bool ExpertCache::init(const GGUFFile& gguf,
     CUDA_CHECK(cudaHostAlloc(&h_stage_, (size_t)MAX_STAGE_SLOTS * slot_bytes_, cudaHostAllocDefault));
 
     // Tier 1.5: Pinned Host RAM Zero-Copy DMA pool:
-    // - On bare-metal Linux with >=24 GB avail RAM, probes up to 100% of experts (~16.3 GiB) for ZERO-COPY 12.2 GB/s DMA!
-    // - On WSL2 (1 GiB cudaHostAlloc cap), falls back smoothly to 832 MiB (512 pinned slots).
+    // - On bare-metal Linux (no /dev/dxg), probes up to min(100% of experts, ram_budget) for zero-copy 12 GB/s DMA.
+    // - On WSL2 (/dev/dxg present, ~1 GiB cudaHostAlloc cap), falls back smoothly to <=832 MiB.
     if (n_layers_ > 1) {
+        bool is_wsl2 = (access("/dev/dxg", F_OK) == 0);
         size_t full_need_mb = ((size_t)total_experts * slot_bytes_ + (1ULL << 20) - 1) >> 20;
-        size_t max_pin_mb = (ram_budget_bytes >= (18ULL << 30))
-            ? full_need_mb
-            : std::min<size_t>(832, ram_budget_bytes >> 20);
+        size_t budget_mb    = ram_budget_bytes >> 20;
+        size_t max_pin_mb   = is_wsl2
+            ? std::min<size_t>(832, budget_mb)
+            : std::min<size_t>(full_need_mb, budget_mb);
         const size_t try_mbs[] = {full_need_mb, 12288, 8192, 4096, 2048, 832, 768, 704, 640, 512, 384};
         for (size_t mb : try_mbs) {
             if (mb > max_pin_mb) continue;
