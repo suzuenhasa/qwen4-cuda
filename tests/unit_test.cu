@@ -1119,6 +1119,101 @@ static bool test_v16_zero_sync_gpu_groups() {
 
     cudaFree(d_slots); cudaFree(d_ids); cudaFree(d_w); cudaFree(d_ng);
     cudaFree(d_miss); cudaFree(d_log); cudaFree(d_grps); cudaFree(d_upds);
+
+    // 6. Verify vectorized FP matmul fast paths (shexp_sc N=1, router F32 256x2048, idx_k BF16 128x2048)
+    ok &= test_quant_matmul(GGML_TYPE_F32,  1,   1, 2048);
+    ok &= test_quant_matmul(GGML_TYPE_F32,  5,   1, 2048);
+    ok &= test_quant_matmul(GGML_TYPE_F32,  1, 256, 2048);
+    ok &= test_quant_matmul(GGML_TYPE_F32,  5, 256, 2048);
+    ok &= test_quant_matmul(GGML_TYPE_BF16, 1, 128, 2048);
+    ok &= test_quant_matmul(GGML_TYPE_BF16, 5, 128, 2048);
+    ok &= test_quant_matmul(GGML_TYPE_F16,  5, 256, 2048);
+
+    // 7. Verify 32-lane warp-parallel moe_router_topk (exact ties + allowed_mask!)
+    {
+        const int M_r = 4, NE = 256, KR = 8;
+        std::mt19937 rng(1601);
+        std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+        std::vector<float> h_log(M_r * NE);
+        for (auto& v : h_log) v = dist(rng);
+        // Inject an exact tie on row 1 (experts 17 and 145)
+        h_log[1 * NE + 17]  = 4.25f;
+        h_log[1 * NE + 145] = 4.25f;
+        std::vector<uint8_t> h_mask(NE, 1);
+        h_mask[17] = 0; // mask out 17 in masked pass
+
+        float *d_rl = nullptr, *d_rw = nullptr;
+        int32_t *d_ri = nullptr;
+        uint8_t *d_rm = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_rl, h_log.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_rw, M_r * KR * 4));
+        CUDA_CHECK(cudaMalloc(&d_ri, M_r * KR * 4));
+        CUDA_CHECK(cudaMalloc(&d_rm, NE));
+        CUDA_CHECK(cudaMemcpy(d_rl, h_log.data(), h_log.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_rm, h_mask.data(), NE, cudaMemcpyHostToDevice));
+
+        bool ok_rt = true;
+        for (int use_mask = 0; use_mask <= 1; ++use_mask) {
+            q4k::moe_router_topk(d_rl, d_ri, d_rw, use_mask ? d_rm : nullptr, M_r, NE, KR, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int32_t> gi(M_r * KR);
+            std::vector<float>   gw(M_r * KR);
+            CUDA_CHECK(cudaMemcpy(gi.data(), d_ri, gi.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(gw.data(), d_rw, gw.size() * 4, cudaMemcpyDeviceToHost));
+            for (int m = 0; m < M_r; ++m) {
+                float lmax = -1e30f;
+                for (int e = 0; e < NE; ++e) if (!use_mask || h_mask[e]) lmax = std::max(lmax, h_log[m * NE + e]);
+                std::vector<float> pr(NE, 0.0f);
+                float lsum = 0.0f;
+                for (int e = 0; e < NE; ++e) {
+                    if (!use_mask || h_mask[e]) { pr[e] = std::exp(h_log[m * NE + e] - lmax); lsum += pr[e]; }
+                }
+                for (int e = 0; e < NE; ++e) pr[e] /= lsum;
+                float wsum = 0.0f;
+                std::vector<int> ri(KR); std::vector<float> rw(KR);
+                for (int k = 0; k < KR; ++k) {
+                    float best = -1.0f; int bid = 0;
+                    for (int e = 0; e < NE; ++e) {
+                        if ((!use_mask || h_mask[e]) && pr[e] > best) { best = pr[e]; bid = e; }
+                    }
+                    ri[k] = bid; rw[k] = best; wsum += best; pr[bid] = -2.0f;
+                }
+                for (int k = 0; k < KR; ++k) {
+                    if (gi[m * KR + k] != ri[k] || std::fabs(gw[m * KR + k] - rw[k] / wsum) > 1e-5f) ok_rt = false;
+                }
+            }
+        }
+        cudaFree(d_rl); cudaFree(d_rw); cudaFree(d_ri); cudaFree(d_rm);
+        ok &= ok_rt;
+        std::printf("  [v16 warp-parallel moe_router_topk (ties+mask)] -> %s\n", ok_rt ? "PASS" : "FAIL");
+    }
+
+    // 8. Verify 2-stage parallel float4 argmax_f32 on full vocab V=248320 (with exact lowest-index tie!)
+    {
+        const int M_a = 5, V = 248320;
+        std::mt19937 rng(1602);
+        std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+        std::vector<float> hl((size_t)M_a * V);
+        for (auto& v : hl) v = dist(rng);
+        int expect[M_a] = {0, 12345, 199999, 248319, 77777};
+        for (int m = 0; m < M_a; ++m) hl[(size_t)m * V + expect[m]] = 42.5f;
+        hl[(size_t)2 * V + 230000] = 42.5f; // exact tie later -> expect 199999!
+
+        float *d_al = nullptr; int32_t *d_ao = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_al, hl.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_ao, M_a * 4));
+        CUDA_CHECK(cudaMemcpy(d_al, hl.data(), hl.size() * 4, cudaMemcpyHostToDevice));
+        q4k::argmax_f32(d_al, d_ao, M_a, V, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        int32_t got[M_a] = {};
+        CUDA_CHECK(cudaMemcpy(got, d_ao, M_a * 4, cudaMemcpyDeviceToHost));
+        bool ok_am = true;
+        for (int m = 0; m < M_a; ++m) if (got[m] != expect[m]) ok_am = false;
+        cudaFree(d_al); cudaFree(d_ao);
+        ok &= ok_am;
+        std::printf("  [v16 parallel float4 argmax_f32 (V=248320, M=5)] -> %s\n", ok_am ? "PASS" : "FAIL");
+    }
+
     return ok;
 }
 

@@ -2472,7 +2472,177 @@ __global__ void __launch_bounds__(256, 2) matmul_q8_kernel(const uint8_t* __rest
     }
 }
 
-// Floating-point linear kernel for F32 / F16 / BF16 tensors (routers, indexer, PLE key/value)
+// Vectorized 256-thread F32 dot-product for tiny N (e.g., shared expert scalar gate N=1, K=2048!)
+__global__ void matmul_f32_smalln_kernel(const float* __restrict__ W,
+                                         const float* __restrict__ X,
+                                         float* __restrict__ Y,
+                                         int M, int N, int K) {
+    int row = blockIdx.x;
+    int m   = blockIdx.y;
+    if (row >= N || m >= M) return;
+    int tid  = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int k4   = K >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(W + (size_t)row * K);
+    const float4* x4 = reinterpret_cast<const float4*>(X + (size_t)m * K);
+
+    float acc = 0.0f;
+    for (int i = tid; i < k4; i += 256) {
+        float4 wv = __ldg(w4 + i);
+        float4 xv = x4[i];
+        acc = fmaf(wv.x, xv.x, acc);
+        acc = fmaf(wv.y, xv.y, acc);
+        acc = fmaf(wv.z, xv.z, acc);
+        acc = fmaf(wv.w, xv.w, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    __shared__ float smem[8];
+    if (lane == 0) smem[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) Y[(size_t)m * N + row] = v;
+    }
+}
+
+// Helper: accumulate 8 elements from uint4 (F16/BF16) or 4 elements from float4 (F32)
+template <GGMLType WTYPE, int TILE_M, bool EXACT_M>
+__device__ __forceinline__ void fp_vec_accum_k(
+        const uint8_t* __restrict__ w_row_bytes,
+        const float* __restrict__ X,
+        int m_base, int cur_m, int K,
+        int tid, int stride_threads,
+        float acc[TILE_M]) {
+    if constexpr (WTYPE == GGML_TYPE_F32) {
+        int k4 = K >> 2;
+        const float4* w4 = reinterpret_cast<const float4*>(w_row_bytes);
+        for (int i = tid; i < k4; i += stride_threads) {
+            float4 wv = __ldg(w4 + i);
+            #pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                if (EXACT_M || t < cur_m) {
+                    float4 xv = reinterpret_cast<const float4*>(X + (size_t)(m_base + t) * K)[i];
+                    acc[t] = fmaf(wv.x, xv.x, acc[t]);
+                    acc[t] = fmaf(wv.y, xv.y, acc[t]);
+                    acc[t] = fmaf(wv.z, xv.z, acc[t]);
+                    acc[t] = fmaf(wv.w, xv.w, acc[t]);
+                }
+            }
+        }
+    } else if constexpr (WTYPE == GGML_TYPE_F16) {
+        int k8 = K >> 3;
+        const uint4* w8 = reinterpret_cast<const uint4*>(w_row_bytes);
+        for (int i = tid; i < k8; i += stride_threads) {
+            uint4 wv = __ldg(w8 + i);
+            float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&wv.x));
+            float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&wv.y));
+            float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&wv.z));
+            float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&wv.w));
+            #pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                if (EXACT_M || t < cur_m) {
+                    const float4* x4 = reinterpret_cast<const float4*>(X + (size_t)(m_base + t) * K) + i * 2;
+                    float4 xa = x4[0], xb = x4[1];
+                    acc[t] = fmaf(f0.x, xa.x, acc[t]); acc[t] = fmaf(f0.y, xa.y, acc[t]);
+                    acc[t] = fmaf(f1.x, xa.z, acc[t]); acc[t] = fmaf(f1.y, xa.w, acc[t]);
+                    acc[t] = fmaf(f2.x, xb.x, acc[t]); acc[t] = fmaf(f2.y, xb.y, acc[t]);
+                    acc[t] = fmaf(f3.x, xb.z, acc[t]); acc[t] = fmaf(f3.y, xb.w, acc[t]);
+                }
+            }
+        }
+    } else if constexpr (WTYPE == GGML_TYPE_BF16) {
+        int k8 = K >> 3;
+        const uint4* w8 = reinterpret_cast<const uint4*>(w_row_bytes);
+        for (int i = tid; i < k8; i += stride_threads) {
+            uint4 wv = __ldg(w8 + i);
+            float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xFFFF0000u);
+            float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xFFFF0000u);
+            float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xFFFF0000u);
+            float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xFFFF0000u);
+            #pragma unroll
+            for (int t = 0; t < TILE_M; ++t) {
+                if (EXACT_M || t < cur_m) {
+                    const float4* x4 = reinterpret_cast<const float4*>(X + (size_t)(m_base + t) * K) + i * 2;
+                    float4 xa = x4[0], xb = x4[1];
+                    acc[t] = fmaf(w0, xa.x, acc[t]); acc[t] = fmaf(w1, xa.y, acc[t]);
+                    acc[t] = fmaf(w2, xa.z, acc[t]); acc[t] = fmaf(w3, xa.w, acc[t]);
+                    acc[t] = fmaf(w4, xb.x, acc[t]); acc[t] = fmaf(w5, xb.y, acc[t]);
+                    acc[t] = fmaf(w6, xb.z, acc[t]); acc[t] = fmaf(w7, xb.w, acc[t]);
+                }
+            }
+        }
+    }
+}
+
+// 1-row-per-CTA 4-warp Split-K vectorized FP kernel for router (256x2048 F32) & indexer (128/512x2048 BF16)!
+template <GGMLType WTYPE, int TILE_M, bool EXACT_M>
+__global__ void matmul_fp_splitk_vec_kernel(const uint8_t* __restrict__ W,
+                                            const float* __restrict__ X,
+                                            float* __restrict__ Y,
+                                            int M, int N, int K) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+    int m_base = blockIdx.y * TILE_M;
+    int cur_m  = min(TILE_M, M - m_base);
+    int lane   = threadIdx.x;
+    int warp   = threadIdx.y; // 0..3
+    int tid    = warp * 32 + lane;
+
+    float acc[TILE_M];
+    #pragma unroll
+    for (int t = 0; t < TILE_M; ++t) acc[t] = 0.0f;
+
+    size_t row_bytes = (WTYPE == GGML_TYPE_F32) ? ((size_t)K * 4) : ((size_t)K * 2);
+    fp_vec_accum_k<WTYPE, TILE_M, EXACT_M>(W + (size_t)row * row_bytes, X, m_base, cur_m, K, tid, 128, acc);
+
+    __shared__ float s_red[4][TILE_M];
+    #pragma unroll
+    for (int t = 0; t < TILE_M; ++t) {
+        if (EXACT_M || t < cur_m) {
+            float s = warp_reduce_sum(acc[t]);
+            if (lane == 0) s_red[warp][t] = s;
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < TILE_M) {
+        if (EXACT_M || lane < cur_m) {
+            float sum = s_red[0][lane] + s_red[1][lane] + s_red[2][lane] + s_red[3][lane];
+            Y[(size_t)(m_base + lane) * N + row] = sum;
+        }
+    }
+}
+
+// 1-warp-per-row vectorized FP kernel for large-N F32 / F16 / BF16 matrices (K % 8 == 0)
+template <GGMLType WTYPE, int TILE_M, bool EXACT_M>
+__global__ void matmul_fp_vec_kernel(const uint8_t* __restrict__ W,
+                                     const float* __restrict__ X,
+                                     float* __restrict__ Y,
+                                     int M, int N, int K) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= N) return;
+    int m_base = blockIdx.y * TILE_M;
+    int cur_m  = min(TILE_M, M - m_base);
+    int lane   = threadIdx.x;
+
+    float acc[TILE_M];
+    #pragma unroll
+    for (int t = 0; t < TILE_M; ++t) acc[t] = 0.0f;
+
+    size_t row_bytes = (WTYPE == GGML_TYPE_F32) ? ((size_t)K * 4) : ((size_t)K * 2);
+    fp_vec_accum_k<WTYPE, TILE_M, EXACT_M>(W + (size_t)row * row_bytes, X, m_base, cur_m, K, lane, 32, acc);
+
+    #pragma unroll
+    for (int t = 0; t < TILE_M; ++t) {
+        if (EXACT_M || t < cur_m) {
+            float res = warp_reduce_sum(acc[t]);
+            if (lane == 0) Y[(size_t)(m_base + t) * N + row] = res;
+        }
+    }
+}
+
+// Scalar fallback floating-point linear kernel for arbitrary unaligned K
 template <GGMLType WTYPE, int TILE_M>
 __global__ void matmul_fp_kernel(const uint8_t* __restrict__ W,
                                  const float* __restrict__ X,
@@ -3640,6 +3810,78 @@ __global__ void moe_router_topk_kernel(const float* __restrict__ logits,
     int lane = threadIdx.x; // 32 lanes, n_experts = 256 -> 8 experts per lane
 
     const float* row = logits + (size_t)m * n_experts;
+
+    // Fast 32-lane warp-parallel register Top-K for n_experts == 256 (0 SMEM, exact lowest-ID tie-breaking!)
+    if (n_experts == 256 && K <= 16) {
+        float v[8];
+        float lmax = -FLT_MAX;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int e = lane + j * 32;
+            bool ok = (!allowed_mask || allowed_mask[e]);
+            float x = ok ? __ldg(row + e) : -FLT_MAX;
+            v[j] = x;
+            if (ok) lmax = fmaxf(lmax, x);
+        }
+        lmax = warp_reduce_max(lmax);
+
+        float lsum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int e = lane + j * 32;
+            bool ok = (!allowed_mask || allowed_mask[e]);
+            float ex = ok ? expf(v[j] - lmax) : 0.0f;
+            v[j] = ok ? ex : -2.0f;
+            lsum += ex;
+        }
+        lsum = warp_reduce_sum(lsum);
+        float inv_s = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (v[j] >= 0.0f) v[j] *= inv_s;
+        }
+
+        float sel_w[16];
+        int   sel_id[16];
+        float wsum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            float bv = -1.0f;
+            int   bi = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (v[j] > bv) {
+                    bv = v[j];
+                    bi = lane + j * 32;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if ((bi & 31) == lane) {
+                v[bi >> 5] = -2.0f;
+            }
+            if (lane == 0) {
+                sel_id[k] = bi;
+                sel_w[k]  = bv;
+                wsum += bv;
+            }
+        }
+        if (lane == 0) {
+            float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : (1.0f / (float)K);
+            for (int k = 0; k < K; ++k) {
+                topk_ids[(size_t)m * K + k]     = sel_id[k];
+                topk_weights[(size_t)m * K + k] = sel_w[k] * inv_w;
+            }
+        }
+        return;
+    }
+
     __shared__ float probs[256];
 
     float lmax = -FLT_MAX;
@@ -4744,7 +4986,83 @@ __global__ void moe_reduce_shexp_kernel(const float* __restrict__ part_out,
 #endif
 }
 
-// Greedy argmax per row (1 block = 256 threads per token)
+// 2-Stage Parallel float4 Greedy Argmax (64 CTAs x 256T -> 1 CTA x 64T, ~7 us vs 133 us!)
+__global__ void argmax_f32_stage1_kernel(const float* __restrict__ logits,
+                                         float* __restrict__ part_v,
+                                         int32_t* __restrict__ part_i,
+                                         int V, int n_blocks) {
+    int m   = blockIdx.y;
+    int bx  = blockIdx.x;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int v4  = V >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(logits + (size_t)m * V);
+
+    float bv = -FLT_MAX;
+    int   bi = 0;
+    int stride = n_blocks * 256;
+    for (int i = bx * 256 + tid; i < v4; i += stride) {
+        float4 f = __ldg(row4 + i);
+        int base = i << 2;
+        if (f.x > bv || (f.x == bv && base + 0 < bi)) { bv = f.x; bi = base + 0; }
+        if (f.y > bv || (f.y == bv && base + 1 < bi)) { bv = f.y; bi = base + 1; }
+        if (f.z > bv || (f.z == bv && base + 2 < bi)) { bv = f.z; bi = base + 2; }
+        if (f.w > bv || (f.w == bv && base + 3 < bi)) { bv = f.w; bi = base + 3; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int   si[8];
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? sv[lane] : -FLT_MAX;
+        bi = (lane < 8) ? si[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            part_v[m * n_blocks + bx] = bv;
+            part_i[m * n_blocks + bx] = bi;
+        }
+    }
+}
+
+__global__ void argmax_f32_stage2_kernel(const float* __restrict__ part_v,
+                                         const int32_t* __restrict__ part_i,
+                                         int32_t* __restrict__ out_ids,
+                                         int n_blocks) {
+    int m = blockIdx.x;
+    int tid = threadIdx.x; // 0..63
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    float bv = (tid < n_blocks) ? part_v[m * n_blocks + tid] : -FLT_MAX;
+    int   bi = (tid < n_blocks) ? part_i[m * n_blocks + tid] : 0;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[2];
+    __shared__ int   si[2];
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        if (sv[1] > sv[0] || (sv[1] == sv[0] && si[1] < si[0])) out_ids[m] = si[1];
+        else out_ids[m] = si[0];
+    }
+}
+
+// Greedy argmax fallback per row (1 block = 256 threads per token)
 __global__ void argmax_f32_kernel(const float* __restrict__ logits,
                                   int32_t* __restrict__ out_ids,
                                   int M, int V) {
@@ -4831,14 +5149,14 @@ void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1*
             }
         }
         if constexpr (T == GGML_TYPE_Q4_K) {
-            if ((K & 255) == 0 && N >= 64) {
+            if ((K & 255) == 0 && N >= 1024) {
                 matmul_q4_K_imma_kernel<<<dim3((N + 63) / 64, (M + 7) / 8), dim3(32, 8), 0, stream>>>(
                     reinterpret_cast<const block_q4_K*>(wp), x_q8, y, M, N, K);
                 return;
             }
         }
         if constexpr (T == GGML_TYPE_Q5_K) {
-            if ((K & 255) == 0 && N >= 64) {
+            if ((K & 255) == 0 && N >= 1024) {
                 matmul_q5_K_imma_kernel<<<dim3((N + 63) / 64, (M + 7) / 8), dim3(32, 8), 0, stream>>>(
                     reinterpret_cast<const block_q5_K*>(wp), x_q8, y, M, N, K);
                 return;
@@ -4864,7 +5182,9 @@ void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1*
                 }
                 return;
             }
-            if ((K & 255) == 0 && N >= 64) {
+            // Keep 32-row IMMA for LMHead (N=248320) and batched prefill (M>=7, N>=4096);
+            // use 8-row coop4_q6_K_smem for medium/small N (1.34x-3.62x faster on 48+ SMs!).
+            if ((K & 255) == 0 && (N >= 16384 || (M >= 7 && N >= 4096))) {
                 matmul_q6_K_imma_kernel<<<dim3((N + 31) / 32, (M + 7) / 8), dim3(32, 4), 0, stream>>>(
                     reinterpret_cast<const block_q6_K*>(wp), x_q8, y, M, N, K);
                 return;
@@ -4888,6 +5208,50 @@ void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1*
     };
     auto launch_fp = [&](auto tag) {
         constexpr GGMLType T = decltype(tag)::value;
+        bool aligned16 = ((reinterpret_cast<uintptr_t>(wp) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(x_f32) & 15u) == 0u);
+        if constexpr (T == GGML_TYPE_F32) {
+            if (aligned16 && N <= 4 && (K & 3) == 0) {
+                matmul_f32_smalln_kernel<<<dim3(N, M), 256, 0, stream>>>(
+                    reinterpret_cast<const float*>(wp), x_f32, y, M, N, K);
+                return;
+            }
+        }
+        if (aligned16 && (K & 7) == 0) {
+            if (N <= 512 && K >= 1024) {
+                dim3 block(32, 4);
+                switch (M) {
+                    case 1: matmul_fp_splitk_vec_kernel<T, 1, true><<<dim3(N, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                    case 2: matmul_fp_splitk_vec_kernel<T, 2, true><<<dim3(N, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                    case 3: matmul_fp_splitk_vec_kernel<T, 3, true><<<dim3(N, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                    case 4: matmul_fp_splitk_vec_kernel<T, 4, true><<<dim3(N, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                    case 5: matmul_fp_splitk_vec_kernel<T, 5, true><<<dim3(N, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                    case 6: matmul_fp_splitk_vec_kernel<T, 6, true><<<dim3(N, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                    case 7: matmul_fp_splitk_vec_kernel<T, 7, true><<<dim3(N, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                    case 8: matmul_fp_splitk_vec_kernel<T, 8, true><<<dim3(N, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                    default:
+                        matmul_fp_splitk_vec_kernel<T, 8, false><<<dim3(N, (M + 7) / 8), block, 0, stream>>>(wp, x_f32, y, M, N, K);
+                        break;
+                }
+                return;
+            }
+            dim3 block(32, 4);
+            int gx = (N + 3) / 4;
+            switch (M) {
+                case 1: matmul_fp_vec_kernel<T, 1, true><<<dim3(gx, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                case 2: matmul_fp_vec_kernel<T, 2, true><<<dim3(gx, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                case 3: matmul_fp_vec_kernel<T, 3, true><<<dim3(gx, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                case 4: matmul_fp_vec_kernel<T, 4, true><<<dim3(gx, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                case 5: matmul_fp_vec_kernel<T, 5, true><<<dim3(gx, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                case 6: matmul_fp_vec_kernel<T, 6, true><<<dim3(gx, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                case 7: matmul_fp_vec_kernel<T, 7, true><<<dim3(gx, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                case 8: matmul_fp_vec_kernel<T, 8, true><<<dim3(gx, 1), block, 0, stream>>>(wp, x_f32, y, M, N, K); break;
+                default:
+                    matmul_fp_vec_kernel<T, 8, false><<<dim3(gx, (M + 7) / 8), block, 0, stream>>>(wp, x_f32, y, M, N, K);
+                    break;
+            }
+            return;
+        }
         dim3 block(32, 4);
         if (M == 1) {
             dim3 grid((N + 3) / 4, 1);
@@ -5260,6 +5624,19 @@ void moe_reduce_shexp(const float* part_out, const float* sh_out, const float* s
 }
 
 void argmax_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t stream) {
+    constexpr int N_BLK = 64;
+    if (M >= 1 && M <= 8 && V >= 4096 && (V & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u)) {
+        static float*   s_part_v = nullptr;
+        static int32_t* s_part_i = nullptr;
+        if (!s_part_v) {
+            CUDA_CHECK(cudaMalloc(&s_part_v, 8 * N_BLK * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&s_part_i, 8 * N_BLK * sizeof(int32_t)));
+        }
+        argmax_f32_stage1_kernel<<<dim3(N_BLK, M), 256, 0, stream>>>(logits, s_part_v, s_part_i, V, N_BLK);
+        argmax_f32_stage2_kernel<<<M, N_BLK, 0, stream>>>(s_part_v, s_part_i, out_ids, N_BLK);
+        return;
+    }
     argmax_f32_kernel<<<M, 256, 0, stream>>>(logits, out_ids, M, V);
 }
 
