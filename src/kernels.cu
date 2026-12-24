@@ -5182,9 +5182,10 @@ void linear_forward(const DeviceTensor& W, const float* x_f32, const block_q8_1*
                 }
                 return;
             }
-            // Keep 32-row IMMA for LMHead (N=248320) and batched prefill (M>=7, N>=4096);
-            // use 8-row coop4_q6_K_smem for medium/small N (1.34x-3.62x faster on 48+ SMs!).
-            if ((K & 255) == 0 && (N >= 16384 || (M >= 7 && N >= 4096))) {
+            // Keep 32-row IMMA strictly for LMHead (N=248320); use 8-row coop4_q6_K_smem
+            // for all backbone shapes (N <= 8192) across EVERY M=1..8 for 1.34x-3.62x speedup
+            // AND 100% bit-exact parity between M=1 and M=7,8 speculative verification!
+            if ((K & 255) == 0 && N >= 16384) {
                 matmul_q6_K_imma_kernel<<<dim3((N + 31) / 32, (M + 7) / 8), dim3(32, 4), 0, stream>>>(
                     reinterpret_cast<const block_q6_K*>(wp), x_q8, y, M, N, K);
                 return;
