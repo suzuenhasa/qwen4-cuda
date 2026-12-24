@@ -1,6 +1,6 @@
 # qwen4-cuda
 
-A standalone C++17 and CUDA inference engine for running **Qwen 4 (`Qwen4-35B-A3B`)** on consumer NVIDIA GPUs (`sm_75` Turing, `sm_89` Ada Lovelace, and `sm_120` Blackwell) starting at 8 GB VRAM, with no Python, PyTorch, or `llama.cpp` runtime dependencies.
+A standalone C++17 and CUDA inference engine for running **Qwen 4 (`Qwen4-35B-A3B`)** on consumer 8–12 GB NVIDIA GPUs (`sm_75` Turing, `sm_89` Ada Lovelace, and `sm_120` Blackwell), with no Python, PyTorch, or `llama.cpp` runtime dependencies. For a dedicated 32 GB pure-VRAM Blackwell engine with native NVFP4/MX Tensor Cores (`1,000–1,300+ tok/s`), see [qwen4-5090](https://github.com/suzuenhasa/qwen4-5090).
 
 `Qwen4-35B-A3B` consists of a 35.9B-parameter Mixture-of-Experts transformer (40 layers, 256 routed experts per layer with top-8 active, 30 Gated DeltaNet layers, 10 Sparse Attention layers, Hyper-Connections, and an optional Layer-40 MTP head) paired with a separate 20.5B-parameter Engram n-gram lookup table, for 56.4B parameters total. Because the full model is 24–32 GB quantized, `qwen4-cuda` keeps the dense backbone and hot experts in VRAM, reads the 20.5B Engram table directly via `mmap` using 0 MB of VRAM, and streams or CPU-offloads cold experts on demand.
 
@@ -16,15 +16,13 @@ All runs use `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ2_XS` 12.95 GB trunk or 4-bit `
 
 | GPU & OS | Quant | Experts in VRAM | Prefill (tok/s) | `M=1` Decode (no spec) | Speculative Decode (`DFlash2`) | Greedy Match |
 |---|---|---:|---:|---:|---:|---|
-| **RTX 2070 8 GB** (Native Linux, `sm_75`) | `UD-IQ2_XS` | 43.9% | 189.6 | 53.20 tok/s | **117.81 tok/s** | 96/96 exact |
-| **RTX 2070 8 GB** (Native Linux, `sm_75`) | `UD-IQ4_XS` (4-bit) | 27.1% | 97.1 | 31.75 tok/s | **50.31 tok/s** (41.64 GPU-only) | 96/96 exact (GPU) |
-| **RTX 2070 8 GB** (WSL2 Windows, `sm_75`) | `UD-IQ2_XS` | 34.5% | 98.7 | 35.93 tok/s | **81.83 tok/s** (`--casd`) | 96/96 exact |
+| **RTX 2070 8 GB** (Native Linux, `v16`) | `UD-IQ2_XS` | 44.0% | **242.6** | **64.98 tok/s** | **115.49 tok/s** (`117.81` in `v13`) | 96/96 exact |
+| **RTX 2070 8 GB** (Native Linux, `v16`) | `UD-IQ4_XS` (4-bit) | 26.7% | **119.6** | **47.37 tok/s** | **66.94 tok/s** (`--casd`, GPU-only) | 96/96 exact |
+| **RTX 2070 8 GB** (WSL2 Windows, `v16`) | `UD-IQ2_XS` | 34.5% | 98.7 | 35.93 tok/s | **81.83 tok/s** (`--casd`) | 96/96 exact |
 | **RTX 4070 12 GB** (Native Linux, `sm_89`) | `UD-IQ2_XS` | 82.4% | 497.3 | 98.81 tok/s | **251.99 tok/s** | 96/96 exact |
 | **RTX 4070 12 GB** (Native Linux, `sm_89`) | `UD-IQ4_XS` (4-bit) | 50.9% | 430.4 | 90.73 tok/s | **160.17 tok/s** (151.43 GPU-only) | 96/96 exact (GPU) |
-| **RTX 5070 12 GB** (Native Linux, `sm_120`) | `UD-IQ2_XS` | 82.2% | 665.2 | 137.05 tok/s | **323.92 tok/s** (1-Graph) | 96/96 exact |
-| **RTX 5070 12 GB** (Native Linux, `sm_120`) | `UD-IQ4_XS` (4-bit) | 50.8% | 480.4 | 115.20 tok/s | **226.12 tok/s** | 96/96 exact |
-| **RTX 5090 32 GB** (Native Linux, `sm_120`) | `UD-IQ2_XS` | 100.0% | 1,122.0 | 210.72 tok/s | **528.89 tok/s** (1-Graph) | 96/96 exact |
-| **RTX 5090 32 GB** (Native Linux, `sm_120`) | `UD-IQ4_XS` (4-bit) | 100.0% | 1,032.8 | 197.07 tok/s | **419.92 tok/s** (1-Graph) | 96/96 exact |
+| **RTX 5070 12 GB** (Native Linux, `v16`) | `UD-IQ2_XS` | 82.2% | 665.2 | 137.05 tok/s | **323.92 tok/s** (1-Graph) | 96/96 exact |
+| **RTX 5070 12 GB** (Native Linux, `v16`) | `UD-IQ4_XS` (4-bit) | 50.8% | 480.4 | 115.20 tok/s | **226.12 tok/s** | 96/96 exact |
 
 ### Controlled 4-Domain Unseen-Prompt Decode (`--bench-unseen`, 384 unseen tokens)
 
@@ -34,13 +32,12 @@ Resets the Tier-1 VRAM cache and frequency counters before every policy, warms o
 |---|---|---:|---:|---|---:|---|
 | **RTX 2070 8 GB** (WSL2, `sm_75`) | `UD-IQ4_XS` | 9.16 | **10.82** | `--casd` | 47.5% | 384/384 exact |
 | **RTX 2070 8 GB** (WSL2, `sm_75`) | `UD-IQ2_XS` | 17.45 | **23.65** (`23.19` `--casd`) | `C=0.50` / `--casd` | 61.5% | 384/384 exact |
-| **RTX 2070 8 GB** (Linux, `sm_75`) | `UD-IQ2_XS` | 41.96 | **59.14** (`58.81` `--casd`) | `C=0.35` / `--casd` | 72.7% | 384/384 exact |
+| **RTX 2070 8 GB** (Linux, `v16`) | `UD-IQ4_XS` | 30.92 | **38.20** (51.89 peak OCP) | `--casd` | 56.0% | 384/384 exact |
+| **RTX 2070 8 GB** (Linux, `v16`) | `UD-IQ2_XS` | 50.76 | **69.85** (87.02 peak OCP) | `C=0.35` / `--casd` | 73.5% | 384/384 exact |
 | **RTX 4070 12 GB** (Linux, `sm_89`) | `UD-IQ4_XS` | 70.59 | **92.80** | `C=0.35` | 79.0% | 384/384 exact |
 | **RTX 4070 12 GB** (Linux, `sm_89`) | `UD-IQ2_XS` | 95.63 | **168.12** | `C=0.35` | 97.8% | 384/384 exact |
-| **RTX 5070 12 GB** (Linux, `sm_120`) | `UD-IQ4_XS` | 97.64 | **141.56** (195.8 peak OCP) | `C=0.35` | 80.1% | 384/384 exact |
-| **RTX 5070 12 GB** (Linux, `sm_120`) | `UD-IQ2_XS` | 127.99 | **225.34** (292.5 peak GWAS) | `--casd` | 97.8% | 384/384 exact |
-| **RTX 5090 32 GB** (Linux, `sm_120`) | `UD-IQ4_XS` | 167.82 | **293.84** (355.6 peak OCP) | `--casd` / `C=0.50` | 98.4% | 384/384 exact |
-| **RTX 5090 32 GB** (Linux, `sm_120`) | `UD-IQ2_XS` | 182.14 | **342.41** (459.6 peak GWAS) | `--casd` | 98.3% | 384/384 exact |
+| **RTX 5070 12 GB** (Linux, `v16`) | `UD-IQ4_XS` | 97.64 | **141.56** (195.8 peak OCP) | `C=0.35` | 80.1% | 384/384 exact |
+| **RTX 5070 12 GB** (Linux, `v16`) | `UD-IQ2_XS` | 127.99 | **225.34** (292.5 peak GWAS) | `--casd` | 97.8% | 384/384 exact |
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the complete version progression (`v1` 0.52 tok/s through `v16`), per-policy comparisons (`No-Spec` vs `K=7` vs `C=0.35` vs `C=0.50` vs `CASD`), hybrid CPU+GPU runs, and pure-GPU kernel timings.
 

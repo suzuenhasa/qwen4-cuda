@@ -11,11 +11,25 @@ All runs use 8K context (`--max-ctx 8192`, or `4096` for `--bench-unseen`), 96 o
 
 ## 1. Native Linux — RTX 2070 8 GB (`sm_75`, PCIe 3.0 x16)
 
-Without Windows WDDM overhead, about 1.0 GiB of extra GDDR6 is available for the GPU expert cache (4,502 / 10,240 experts = 43.9% for `UD-IQ2_XS`; 2,775 / 10,240 = 27.1% for `UD-IQ4_XS`), and all 10,240 experts fit in page-locked host RAM for direct PCIe DMA. (`v10`–`v11` measured on Xeon E5-1680 v3 8C; `v13` measured on Core i7-6850K 6C/12T with `CUDA_VISIBLE_DEVICES=0`, PCIe 3.0 x16.)
+Without Windows WDDM overhead, about 1.0 GiB of extra GDDR6 is available for the GPU expert cache (4,504 / 10,240 experts = 44.0% for `UD-IQ2_XS`; 2,738–2,770 / 10,240 = 26.7–27.1% for `UD-IQ4_XS`), and all 10,240 experts fit in page-locked host RAM for direct PCIe DMA. (`v10`–`v11` and `v16` measured on Xeon E5-1680 v3 8C/16T; `v13` measured on Core i7-6850K 6C/12T with `CUDA_VISIBLE_DEVICES=0`, PCIe 3.0 x16.)
 
 | Version & Quant | Mode (96 tok, warm unless noted) | Prefill (tok/s) | Decode (tok/s) | GPU Hit | PCIe Traffic | Speculative Accept | Greedy Match |
 |---|---|---:|---:|---:|---:|---:|---|
-| **v13 `UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, GPU-only)** | **189.6** | **117.81** | **95.2%** | **2.12 GiB** | **4.13 tok/step (84.7%)** | **96/96 exact** |
+| **v16 `UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, GPU-only)** | **237.5** | **115.49** | **95.4%** | **2.24 GiB** | **3.28 tok/step (68.8%)** | **96/96 exact** |
+| v16 `UD-IQ2_XS` | `--streaming --dflash` (`C=0.35`, GPU-only) | 217.8 | 112.75 | 93.6% | 3.04 GiB | 3.54 tok/step (65.7%) | 96/96 exact |
+| v16 `UD-IQ2_XS` | `--streaming --dflash --casd` (GPU-only) | **242.6** | 111.80 | 95.5% | 2.34 GiB | 3.67 tok/step (64.3%) | 96/96 exact |
+| v16 `UD-IQ2_XS` | `--streaming --dflash --coexec 2` (`C=0.35`) | 160.3 | 98.59 | 95.3% | 1.35 GiB | 3.46 tok/step (67.0%) | 96/96 exact |
+| v16 `UD-IQ2_XS` | `--hybrid --dflash` (`C=0.35`, steady) | 102.5 | 82.85 | 95.5% | 0.21 GiB | 3.52 tok/step (69.4%) | — |
+| **v16 `UD-IQ2_XS`** | **`--streaming` (no drafter, `M=1` ref, GPU-only)** | **203.1** | **64.98** | **92.5%** | **3.00 GiB** | — | **Reference** |
+| v16 `UD-IQ2_XS` | `--streaming --dflash` (cold start, 6,171 disk reads) | 36.2 | 49.53 | 80.3% | 7.57 GiB | 3.54 tok/step (65.7%) | 96/96 exact |
+| **v16 `UD-IQ4_XS`** | **`--streaming --dflash --casd` (4-bit, GPU-only)** | **119.6** | **66.94** | **84.6%** | **11.26 GiB** | **2.69 tok/step (69.3%)** | **96/96 exact** |
+| v16 `UD-IQ4_XS` | `--streaming --dflash` (`C=0.35`, 4-bit, GPU-only) | 117.6 | 64.29 | 82.8% | 12.44 GiB | 2.85 tok/step (67.0%) | 96/96 exact |
+| v16 `UD-IQ4_XS` | `--streaming --dflash` (`C=0.50`, 4-bit, GPU-only) | 119.5 | 63.05 | 84.2% | 11.79 GiB | 2.58 tok/step (67.4%) | 96/96 exact |
+| v16 `UD-IQ4_XS` | `--streaming --dflash --coexec auto` (`K=5`, 4-bit) | 139.2 | 64.69 | 81.5% | 6.51 GiB | 3.33 tok/step (64.8%) | — |
+| v16 `UD-IQ4_XS` | `--hybrid --dflash` (`C=0.35`, 4-bit) | 97.8 | 51.79 | 83.4% | 0.18 GiB | 2.91 tok/step (66.3%) | — |
+| **v16 `UD-IQ4_XS`** | **`--streaming` (no drafter, `M=1` ref, 4-bit)** | **104.8** | **47.37** | **80.2%** | **12.78 GiB** | — | **Reference** |
+| v16 `UD-IQ4_XS` | `--streaming --dflash` (cold start, 6,062 disk reads) | 34.7 | 38.59 | 68.7% | 19.16 GiB | 2.85 tok/step (67.0%) | 96/96 exact |
+| **v13 `UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, GPU-only)** | 189.6 | **117.81** | 95.2% | 2.12 GiB | 4.13 tok/step (84.7%) | 96/96 exact |
 | v13 `UD-IQ2_XS` | `--streaming --dflash` (`C=0.35`, GPU-only) | 171.1 | 108.40 | 93.7% | 2.90 GiB | 4.13 tok/step (74.2%) | 96/96 exact |
 | v13 `UD-IQ2_XS` | `--streaming --dflash --coexec 2` (`C=0.35`) | 86.8 | 74.50 | 95.2% | 1.30 GiB | 4.32 tok/step (76.8%) | 96/96 exact |
 | v13 `UD-IQ2_XS` | `--hybrid --dflash` (`C=0.50`, `K=5`) | 100.2 | 70.71 | 95.9% | 0.17 GiB | 3.23 tok/step (75.3%) | — |
@@ -151,6 +165,16 @@ To measure performance without cache leakage across runs, `--bench-unseen` reset
 | Linux 4070 12 GB `v13` `UD-IQ4_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 63.83 | 82.0% | 69.60 GiB | 25.2% | 384/384 exact |
 | **Linux 4070 12 GB `v13` `UD-IQ4_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **92.80** | **79.0%** | **51.74 GiB** | **56.2%** | **384/384 exact** |
 | Linux 4070 12 GB `v13` `UD-IQ4_XS` (`--streaming`) | `DFlash2` `--casd` (cache-aware) | 92.10 | 78.3% | 52.07 GiB | 61.2% | 384/384 exact |
+| Linux 2070 8 GB `v16` `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 50.76 | 73.8% | 39.20 GiB | — | Reference |
+| Linux 2070 8 GB `v16` `UD-IQ2_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 52.53 | 77.3% | 50.62 GiB | 27.9% | 384/384 exact |
+| **Linux 2070 8 GB `v16` `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **69.85** | **73.5%** | **37.08 GiB** | **67.2%** | **384/384 exact** |
+| Linux 2070 8 GB `v16` `UD-IQ2_XS` (`--streaming`) | `DFlash2` static `C=0.50` | 68.92 | 73.3% | 36.57 GiB | 72.5% | 384/384 exact |
+| **Linux 2070 8 GB `v16` `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` `--casd` (cache-aware)** | **69.36** | **73.1%** | **36.97 GiB** | **70.2%** | **384/384 exact** |
+| Linux 2070 8 GB `v16` `UD-IQ4_XS` (`--streaming`) | No speculation (`M=1` ref) | 30.92 | 56.7% | 106.08 GiB | — | Reference |
+| Linux 2070 8 GB `v16` `UD-IQ4_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 25.37 | 57.0% | 149.57 GiB | 29.0% | 384/384 exact |
+| Linux 2070 8 GB `v16` `UD-IQ4_XS` (`--streaming`) | `DFlash2` static `C=0.35` | 36.71 | 55.7% | 104.85 GiB | 59.9% | 384/384 exact |
+| Linux 2070 8 GB `v16` `UD-IQ4_XS` (`--streaming`) | `DFlash2` static `C=0.50` | 36.71 | 55.3% | 103.06 GiB | 65.7% | 384/384 exact |
+| **Linux 2070 8 GB `v16` `UD-IQ4_XS` (`--streaming`)** | **`DFlash2` `--casd` (cache-aware)** | **38.20** | **56.0%** | **97.65 GiB** | **70.8%** | **384/384 exact** |
 | Linux 2070 8 GB `v13` `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 41.96 | 75.5% | 36.92 GiB | — | Reference |
 | Linux 2070 8 GB `v13` `UD-IQ2_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 34.30 | 76.8% | 50.99 GiB | 28.2% | 384/384 exact |
 | **Linux 2070 8 GB `v13` `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **59.14** | **72.7%** | **36.47 GiB** | **69.1%** | **384/384 exact** |
@@ -172,4 +196,4 @@ To measure performance without cache leakage across runs, `--bench-unseen` reset
 | WSL2 2070 8 GB `v12` `UD-IQ2_XS` (`--streaming`) | `DFlash2` static `C=0.50` | 23.65 | 61.4% | 50.89 GiB | 76.1% | 384/384 exact |
 | **WSL2 2070 8 GB `v12` `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` `--casd` (cache-aware)** | **23.19** | **61.5%** | **50.32 GiB** | **79.4%** | **384/384 exact** |
 
-On native Linux `v13` (`RTX 2070`, `UD-IQ2_XS`, 44.5% VRAM residency), cold domain-shift unseen-prompt throughput reaches `58.81–59.14 tok/s` aggregate across all 4 domains (peaking at `76.69 tok/s` on unseen GWAS genetics and `67.61 tok/s` on unseen 2D plasma physics, `384/384` exact), with `--casd` winning the hardest low-hit domain (Bronze Age history at 54.6% hit rate: `49.66 tok/s` vs. `48.49` `C=0.35`, `47.70` `C=0.50`, `36.44` no-spec, and `29.05` `K=7`). On WSL2, unthrottled `DFlash2` (`K=7`) is slower than running without speculation (e.g., 6.75 vs. 9.16 tok/s on 4-bit `UD-IQ4_XS`) because rejected draft tokens drag gigabytes of unneeded experts across PCIe; `--casd` adapts automatically without manual threshold tuning, sweeping all 4 unseen domains on 4-bit `UD-IQ4_XS` (+6.5% over `C=0.50`, +60.3% over `K=7`, with 39.4% less PCIe traffic than `K=7` and 6.6% less PCIe traffic than no speculation at all) and winning `--hybrid` overall (+7.6% over `C=0.50`).
+On native Linux `v16` (`RTX 2070`, `UD-IQ2_XS`, 44.5% VRAM residency), cold domain-shift unseen-prompt throughput reaches `69.36–69.85 tok/s` aggregate across all 4 domains (peaking at `87.02 tok/s` on unseen 2D plasma physics and `86.91 tok/s` on unseen GWAS genetics, `384/384` exact), up from `58.81–59.14 tok/s` in `v13`. On 4-bit `UD-IQ4_XS` (27.1% VRAM residency), unthrottled `K=7` slows decode down from `30.92` to `25.37 tok/s` (+41% PCIe traffic), whereas `--casd` skips speculation on 24% of cold-cache steps, reduces PCIe traffic below `M=1` (`97.65` vs `106.08 GiB`), and beats every static policy at `38.20 tok/s` (`51.89 tok/s` peak OCP, `384/384` exact). On WSL2, unthrottled `DFlash2` (`K=7`) is slower than running without speculation (e.g., 6.75 vs. 9.16 tok/s on 4-bit `UD-IQ4_XS`) because rejected draft tokens drag gigabytes of unneeded experts across PCIe; `--casd` adapts automatically without manual threshold tuning, sweeping all 4 unseen domains on 4-bit `UD-IQ4_XS` (+6.5% over `C=0.50`, +60.3% over `K=7`, with 39.4% less PCIe traffic than `K=7` and 6.6% less PCIe traffic than no speculation at all) and winning `--hybrid` overall (+7.6% over `C=0.50`).
