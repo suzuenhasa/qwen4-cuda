@@ -208,7 +208,8 @@ public:
                        bool only_last_logits,
                        bool save_replay_trace,
                        float* d_logits_out,
-                       float* d_h_nextn_out = nullptr);
+                       float* d_h_nextn_out = nullptr,
+                       bool already_snapshotted = false);
 
     // Run 1-layer built-in MTP head for M tokens + previous trunk/mtp h [M, 8192] at [pos_start..pos_start+M-1].
     // If return_last_token=true, returns greedy drafted token id and copies last MTP hidden state to d_h_nextn_io!
@@ -346,7 +347,9 @@ private:
     float*      d_moe_part_    = nullptr; // [MAX_BATCH * 8, 2048] (512 KB deterministic atomic-free buffer!)
     ExpertGroupTask* d_hit_groups_  = nullptr; // [MAX_BATCH * 8]
     ExpertGroupTask* d_miss_groups_ = nullptr; // [MAX_BATCH * 8]
-    int32_t*         d_n_groups_    = nullptr; // [1] for zero-sync VRAM-only GPU dispatch!
+    int32_t*         d_n_groups_    = nullptr; // [1] for zero-sync / GPU-first dispatch!
+    int32_t*         d_any_miss_flag_ = nullptr; // [1] set to 1 on any VRAM miss inside Full-Trunk 1-Graph
+    uint8_t*         d_zero_sync_exps_= nullptr; // [MAX_BATCH * 320] CASD routing trace in Full-Trunk 1-Graph
     float*           d_cpu_out_     = nullptr; // [MAX_BATCH, 2048] 8 KB/tok H2D buffer for Hybrid AVX2!
     float*      d_logits_      = nullptr; // [MAX_BATCH, vocab_size]
     int32_t*    d_argmax_      = nullptr; // [MAX_BATCH]
@@ -367,11 +370,17 @@ private:
     float*           h_cpu_out_pin_ = nullptr; // [MAX_BATCH, 2048] H2D result for Hybrid AVX2!
     block_q8_1*      h_x_q8_cpu_    = nullptr; // [MAX_BATCH, 2048/32] CPU Q8_1 scratch!
     int32_t*         h_pos_pin_     = nullptr; // [1] pinned host pos_start!
+    int32_t*         h_any_miss_pin_ = nullptr; // [1] pinned D2H miss flag for Full-Trunk 1-Graph!
+    uint8_t*         h_zero_sync_exps_pin_ = nullptr; // [MAX_BATCH * 320] pinned CASD routing trace!
 
-    // v11: Per-layer static CUDA Graph caches (collapses ~1,040 launches/step -> ~80 graph launches!)
+    // v11/v16: Static CUDA Graph caches (per-layer + GPU-first hits + Full-Trunk 1-Graph Zero-Sync!)
     std::vector<std::unordered_map<uint32_t, cudaGraphExec_t>> attn_router_graphs_;
     std::vector<std::unordered_map<uint32_t, cudaGraphExec_t>> shexp_graphs_;
+    std::vector<std::unordered_map<uint32_t, cudaGraphExec_t>> shexp_hits_graphs_;
+    std::unordered_map<uint32_t, cudaGraphExec_t>              full_trunk_graphs_;
     std::unordered_map<uint32_t, cudaGraphExec_t>              lm_head_graphs_;
+    bool                                                       zero_sync_armed_ = false;
+    int                                                        cur_step_misses_ = 0;
 
     ExpertCache::ResolvedBatch resolved_batch_;
     MoEMode      cur_moe_mode_   = MoEMode::HYBRID_AVX2;
@@ -406,5 +415,6 @@ private:
                              const int32_t* d_pos_start = nullptr);
     void run_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace);
     void snapshot_recurrent_states();
+    void restore_recurrent_states_only();
     void restore_and_replay_recurrent_states(int n_accept);
 };

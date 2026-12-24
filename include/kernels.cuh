@@ -37,6 +37,12 @@ struct ExpertGroupTask {
     uint8_t     slot_k[8];   // exact router rank [0..7] for deterministic atomic-free reduction!
 };
 
+// Small (key, slot) update record for stream-ordered GPU slot-table mirroring
+struct SlotTableUpdate {
+    int32_t key;  // layer * n_experts + exp
+    int32_t slot; // >= 0 resident slot, or -1 evicted
+};
+
 namespace q4k {
 
 // -------------------------------------------------------------------------
@@ -281,8 +287,10 @@ void silu_mul_q8(const float* gate, const float* up, block_q8_1* out_q8, int n, 
 void add_gated_shexp(float* out, const float* shexp, const float* sh_gate,
                      int M, int D, cudaStream_t stream);
 
-// Zero-sync GPU-side grouped task builder for 100% All-in-VRAM mode!
-// Groups (M x K) topk_ids by unique expert entirely on GPU -> zero CPU sync across all 40 layers!
+// Zero-sync / GPU-first grouped task builder (zero-stack SMEM, 32-thread warp!)
+// - abort_on_miss = true:  Full-trunk zero-sync mode; sets *d_any_miss_flag=1 & *d_n_groups=0 on any miss
+//                          (and early-exits subsequent layers if *d_any_miss_flag != 0).
+// - abort_on_miss = false: GPU-first overlapping hit mode; skips slot<0 misses and groups all VRAM hits!
 void moe_build_vram_groups_gpu(
     const int32_t*   d_topk_ids,      // [M, K]
     const float*     d_topk_weights,  // [M, K]
@@ -296,7 +304,19 @@ void moe_build_vram_groups_gpu(
     GGMLType         down_type,
     ExpertGroupTask* d_groups_out,    // [M * K]
     int32_t*         d_n_groups_out,  // [1]
-    int M, int K, cudaStream_t stream);
+    int M, int K, cudaStream_t stream,
+    int32_t*         d_any_miss_flag = nullptr,
+    bool             abort_on_miss   = false,
+    uint8_t*         d_exp_log       = nullptr, // optional [M, 320] for CASD zero-sync routing trace
+    int              layer_idx       = 0);
+
+// Graph-capturable 1-thread reset of a single int32 device flag to 0
+void zero_i32_gpu(int32_t* d_val, cudaStream_t stream);
+
+// Stream-ordered sparse update of GPU-resident d_vram_slot_table_
+void apply_slot_table_updates_gpu(int32_t* d_slot_table_base,
+                                  const SlotTableUpdate* d_updates,
+                                  int n_updates, cudaStream_t stream);
 
 // Batched MoE Phase 1 & 2 supporting optional GPU-side `d_n_groups` pointer (nullptr -> use host n_groups)
 // Passing known_gate_type / known_up_type / known_down_type dispatches zero-spill SMEM-grid typed kernels!

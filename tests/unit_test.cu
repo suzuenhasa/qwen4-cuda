@@ -975,6 +975,153 @@ static bool test_v13_typed_moe_and_imma() {
     return all_ok;
 }
 
+static bool test_v16_zero_sync_gpu_groups() {
+    bool ok = true;
+    const int M = 3, K = 8;
+    const size_t slot_bytes = 1024, off_up = 256, off_down = 512;
+    const uint8_t* fake_pool = reinterpret_cast<const uint8_t*>(0x1000000ULL);
+
+    // 1. Initialize slot table [512] to -1, then apply sparse updates via apply_slot_table_updates_gpu!
+    int32_t *d_slots = nullptr, *d_ids = nullptr, *d_ng = nullptr, *d_miss = nullptr;
+    float *d_w = nullptr;
+    uint8_t *d_log = nullptr;
+    ExpertGroupTask *d_grps = nullptr;
+    SlotTableUpdate *d_upds = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_slots, 512 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_slots, 0xFF, 512 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_ids,   M * K * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_w,     M * K * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ng,    sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_miss,  sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_log,   M * 320));
+    CUDA_CHECK(cudaMemset(d_log, 0, M * 320));
+    CUDA_CHECK(cudaMalloc(&d_grps,  M * K * sizeof(ExpertGroupTask)));
+    CUDA_CHECK(cudaMalloc(&d_upds,  32 * sizeof(SlotTableUpdate)));
+
+    // Layer 1 starts at offset 256 in d_slots; populate experts {2, 5, 10, 11, 20, 30, 40, 50, 99}
+    std::vector<SlotTableUpdate> upds = {
+        {256 + 2, 10}, {256 + 5, 11}, {256 + 10, 12}, {256 + 11, 13},
+        {256 + 20, 14}, {256 + 30, 15}, {256 + 40, 16}, {256 + 50, 17},
+        {256 + 99, 18}, {256 + 77, 19}
+    };
+    CUDA_CHECK(cudaMemcpy(d_upds, upds.data(), upds.size() * sizeof(SlotTableUpdate), cudaMemcpyHostToDevice));
+    q4k::apply_slot_table_updates_gpu(d_slots, d_upds, (int)upds.size(), 0);
+    // Evict expert 77
+    SlotTableUpdate evict = {256 + 77, -1};
+    CUDA_CHECK(cudaMemcpy(d_upds, &evict, sizeof(SlotTableUpdate), cudaMemcpyHostToDevice));
+    q4k::apply_slot_table_updates_gpu(d_slots, d_upds, 1, 0);
+
+    // 2. All-hit test with abort_on_miss=true & exp_log (layer 1):
+    //    Token 0: {2, 5, 10, 11, 20, 30, 40, 50}
+    //    Token 1: {2, 10, 20, 30, 40, 50, 99, 5}  (shares 7 experts with tok 0!)
+    //    Token 2: {99, 2, 5, 11, 20, 30, 40, 50}
+    int32_t h_ids[M * K] = {
+         2,  5, 10, 11, 20, 30, 40, 50,
+         2, 10, 20, 30, 40, 50, 99,  5,
+        99,  2,  5, 11, 20, 30, 40, 50
+    };
+    float h_w[M * K];
+    for (int i = 0; i < M * K; ++i) h_w[i] = 0.05f + 0.01f * i;
+    CUDA_CHECK(cudaMemcpy(d_ids, h_ids, sizeof(h_ids), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w,   h_w,   sizeof(h_w),   cudaMemcpyHostToDevice));
+
+    q4k::zero_i32_gpu(d_miss, 0);
+    q4k::moe_build_vram_groups_gpu(
+        d_ids, d_w, d_slots + 256, fake_pool, slot_bytes, off_up, off_down,
+        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+        d_grps, d_ng, M, K, 0, d_miss, /*abort_on_miss=*/true, d_log, /*layer_idx=*/1);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    int32_t ng = -1, miss = -1;
+    std::vector<ExpertGroupTask> h_grps(M * K);
+    std::vector<uint8_t> h_log(M * 320);
+    CUDA_CHECK(cudaMemcpy(&ng,   d_ng,   4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&miss, d_miss, 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_grps.data(), d_grps, sizeof(ExpertGroupTask) * M * K, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_log.data(),  d_log,  h_log.size(), cudaMemcpyDeviceToHost));
+
+    bool ok_hit = (miss == 0 && ng == 9);
+    int total_pairs = 0;
+    for (int g = 0; g < ng && ok_hit; ++g) {
+        if (h_grps[g].inter_base != total_pairs) ok_hit = false;
+        total_pairs += h_grps[g].n_toks;
+    }
+    if (total_pairs != M * K) ok_hit = false;
+    // Check group 0 (expert 2 -> slot 10) has 3 tokens {0, 1, 2} with exact pointers & slot_k {0, 0, 1}
+    if (ok_hit) {
+        const auto& g0 = h_grps[0];
+        if (g0.gate_ptr != fake_pool + 10 * slot_bytes || g0.up_ptr != fake_pool + 10 * slot_bytes + off_up ||
+            g0.down_ptr != fake_pool + 10 * slot_bytes + off_down || g0.n_toks != 3 ||
+            g0.tok_idx[0] != 0 || g0.tok_idx[1] != 1 || g0.tok_idx[2] != 2 ||
+            g0.slot_k[0] != 0 || g0.slot_k[1] != 0 || g0.slot_k[2] != 1) {
+            ok_hit = false;
+        }
+        // Check exp_log at layer 1 matches h_ids
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < K; ++k) {
+                if (h_log[m * 320 + 1 * 8 + k] != (uint8_t)h_ids[m * K + k]) ok_hit = false;
+            }
+        }
+    }
+    ok &= ok_hit;
+    std::printf("  [v16 GPU groups all-hit + exp_log] ng=%d miss=%d pairs=%d -> %s\n",
+                ng, miss, total_pairs, ok_hit ? "PASS" : "FAIL");
+
+    // 3. Miss-abort test (expert 77 was evicted -> slot = -1) with abort_on_miss=true:
+    h_ids[1 * K + 3] = 77; // inject evicted expert into tok 1
+    CUDA_CHECK(cudaMemcpy(d_ids, h_ids, sizeof(h_ids), cudaMemcpyHostToDevice));
+    q4k::zero_i32_gpu(d_miss, 0);
+    q4k::moe_build_vram_groups_gpu(
+        d_ids, d_w, d_slots + 256, fake_pool, slot_bytes, off_up, off_down,
+        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+        d_grps, d_ng, M, K, 0, d_miss, /*abort_on_miss=*/true);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(&ng,   d_ng,   4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&miss, d_miss, 4, cudaMemcpyDeviceToHost));
+    bool ok_abort = (miss == 1 && ng == 0);
+
+    // 4. Subsequent layer early-exit test when *d_miss == 1 (even if all experts hit!):
+    h_ids[1 * K + 3] = 30;
+    CUDA_CHECK(cudaMemcpy(d_ids, h_ids, sizeof(h_ids), cudaMemcpyHostToDevice));
+    q4k::moe_build_vram_groups_gpu(
+        d_ids, d_w, d_slots + 256, fake_pool, slot_bytes, off_up, off_down,
+        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+        d_grps, d_ng, M, K, 0, d_miss, /*abort_on_miss=*/true);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(&ng,   d_ng,   4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&miss, d_miss, 4, cudaMemcpyDeviceToHost));
+    ok_abort &= (miss == 1 && ng == 0);
+    ok &= ok_abort;
+    std::printf("  [v16 GPU groups abort-on-miss + early-exit] ng=%d miss=%d -> %s\n",
+                ng, miss, ok_abort ? "PASS" : "FAIL");
+
+    // 5. GPU-first overlapping hit mode (abort_on_miss=false): skips evicted expert 77 & uncached 200, groups all hits!
+    h_ids[0 * K + 2] = 77;  // miss
+    h_ids[1 * K + 3] = 200; // miss
+    h_ids[2 * K + 0] = 77;  // miss
+    CUDA_CHECK(cudaMemcpy(d_ids, h_ids, sizeof(h_ids), cudaMemcpyHostToDevice));
+    q4k::zero_i32_gpu(d_miss, 0);
+    q4k::moe_build_vram_groups_gpu(
+        d_ids, d_w, d_slots + 256, fake_pool, slot_bytes, off_up, off_down,
+        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+        d_grps, d_ng, M, K, 0, d_miss, /*abort_on_miss=*/false);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(&ng,   d_ng,   4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&miss, d_miss, 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_grps.data(), d_grps, sizeof(ExpertGroupTask) * M * K, cudaMemcpyDeviceToHost));
+    int hit_pairs = 0;
+    for (int g = 0; g < ng; ++g) hit_pairs += h_grps[g].n_toks;
+    bool ok_partial = (miss == 0 && ng == 9 && hit_pairs == (M * K - 3));
+    ok &= ok_partial;
+    std::printf("  [v16 GPU-first partial hits (skip misses)] ng=%d miss=%d hit_pairs=%d/%d -> %s\n",
+                ng, miss, hit_pairs, M * K - 3, ok_partial ? "PASS" : "FAIL");
+
+    cudaFree(d_slots); cudaFree(d_ids); cudaFree(d_w); cudaFree(d_ng);
+    cudaFree(d_miss); cudaFree(d_log); cudaFree(d_grps); cudaFree(d_upds);
+    return ok;
+}
+
 int main() {
     std::printf("=== qwen4-cuda Kernel Mathematical Verification Suite ===\n");
     bool all_ok = true;
@@ -1007,6 +1154,7 @@ int main() {
     all_ok &= test_v11_iq_multi_and_moe();
     all_ok &= test_v12_casd_controller();
     all_ok &= test_v13_typed_moe_and_imma();
+    all_ok &= test_v16_zero_sync_gpu_groups();
 
     std::printf("=== RESULT: %s ===\n", all_ok ? "ALL TESTS PASSED!" : "FAILURE DETECTED!");
     return all_ok ? 0 : 1;

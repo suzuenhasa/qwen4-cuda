@@ -16,6 +16,8 @@ ExpertCache::~ExpertCache() {
     if (d_pool_) cudaFree(d_pool_);
     if (d_vram_mask_) cudaFree(d_vram_mask_);
     if (d_vram_slot_table_) cudaFree(d_vram_slot_table_);
+    if (d_slot_upd_) cudaFree(d_slot_upd_);
+    if (h_slot_upd_pin_) cudaFreeHost(h_slot_upd_pin_);
     if (h_stage_) cudaFreeHost(h_stage_);
     if (h_pin_pool_) cudaFreeHost(h_pin_pool_);
     if (h_ram_pool_) std::free(h_ram_pool_);
@@ -191,6 +193,13 @@ bool ExpertCache::init(const GGUFFile& gguf,
     gpu_lru_head_ = 0;
     gpu_lru_tail_ = n_hot_slots_ - 1;
 
+    // Allocate 40 KB GPU live slot-table mirror + tiny sparse update buffers (zero-sync & GPU-first MoE!)
+    CUDA_CHECK(cudaMalloc(&d_vram_slot_table_, (size_t)total_experts * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_vram_slot_table_, 0xFF, (size_t)total_experts * sizeof(int32_t))); // all -1
+    CUDA_CHECK(cudaMalloc(&d_slot_upd_, (size_t)MAX_SLOT_UPDATES * sizeof(SlotTableUpdate)));
+    CUDA_CHECK(cudaHostAlloc(&h_slot_upd_pin_, (size_t)MAX_SLOT_UPDATES * sizeof(SlotTableUpdate), cudaHostAllocDefault));
+    gpu_slot_table_dirty_ = false;
+
     // Allocate pinned host staging ring (64 slots = ~104 MiB)
     CUDA_CHECK(cudaHostAlloc(&h_stage_, (size_t)MAX_STAGE_SLOTS * slot_bytes_, cudaHostAllocDefault));
 
@@ -281,6 +290,33 @@ void ExpertCache::reset_vram_cache() {
     cur_epoch_ = 1;
     freq_age_counter_ = 0;
     stats_.reset();
+    if (d_vram_slot_table_) {
+        CUDA_CHECK(cudaMemset(d_vram_slot_table_, 0xFF, (size_t)n_layers_ * n_experts_ * sizeof(int32_t)));
+    }
+    gpu_slot_table_dirty_ = false;
+}
+
+void ExpertCache::flush_slot_updates(const std::vector<SlotTableUpdate>& updates, cudaStream_t stream) {
+    if (updates.empty() || !d_vram_slot_table_) return;
+    int n = (int)updates.size();
+    if (n <= MAX_SLOT_UPDATES) {
+        std::memcpy(h_slot_upd_pin_, updates.data(), (size_t)n * sizeof(SlotTableUpdate));
+        CUDA_CHECK(cudaMemcpyAsync(d_slot_upd_, h_slot_upd_pin_, (size_t)n * sizeof(SlotTableUpdate),
+                                   cudaMemcpyHostToDevice, stream));
+        q4k::apply_slot_table_updates_gpu(d_vram_slot_table_, d_slot_upd_, n, stream);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(d_vram_slot_table_, gpu_slot_of_.data(),
+                                   (size_t)n_layers_ * n_experts_ * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+}
+
+void ExpertCache::sync_gpu_slot_table_if_dirty(cudaStream_t stream) {
+    if (!gpu_slot_table_dirty_ || !d_vram_slot_table_) return;
+    CUDA_CHECK(cudaMemcpyAsync(d_vram_slot_table_, gpu_slot_of_.data(),
+                               (size_t)n_layers_ * n_experts_ * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+    gpu_slot_table_dirty_ = false;
 }
 
 void ExpertCache::load_expert_to_buf(int layer, int exp, uint8_t* dst) {
@@ -362,6 +398,12 @@ void ExpertCache::prewarm_gpu(int max_slots_to_warm) {
             count++;
         }
     }
+    if (d_vram_slot_table_) {
+        CUDA_CHECK(cudaMemcpy(d_vram_slot_table_, gpu_slot_of_.data(),
+                              (size_t)n_layers_ * n_experts_ * sizeof(int32_t),
+                              cudaMemcpyHostToDevice));
+    }
+    gpu_slot_table_dirty_ = false;
 }
 
 void ExpertCache::plan_batch(
@@ -370,11 +412,13 @@ void ExpertCache::plan_batch(
         const float*   h_topk_weights,
         int M, int K,
         ResolvedBatch& out,
-        int coexec_cpu_max) {
+        int coexec_cpu_max,
+        bool skip_hit_groups) {
     out.hit_groups.clear();
     out.miss_groups.clear();
     out.fetches.clear();
     out.cpu_groups.clear();
+    out.slot_updates.clear();
     out.gpu_slot_mask = ~0ULL;
     out.layer = layer;
 
@@ -415,18 +459,20 @@ void ExpertCache::plan_batch(
                 stats_.gpu_hits++;
                 gpu_epoch_[slot] = cur_epoch_;
                 lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, slot);
-                int16_t gi = hit_gidx[exp];
-                if (gi < 0) {
-                    gi = (int16_t)out.hit_groups.size();
-                    hit_gidx[exp] = gi;
-                    out.hit_groups.push_back(make_group_template(layer, slot));
-                }
-                auto& grp = out.hit_groups[gi];
-                if (grp.n_toks < 8) {
-                    grp.tok_idx[grp.n_toks] = m;
-                    grp.weight[grp.n_toks]  = w;
-                    grp.slot_k[grp.n_toks]  = (uint8_t)k;
-                    grp.n_toks++;
+                if (!skip_hit_groups) {
+                    int16_t gi = hit_gidx[exp];
+                    if (gi < 0) {
+                        gi = (int16_t)out.hit_groups.size();
+                        hit_gidx[exp] = gi;
+                        out.hit_groups.push_back(make_group_template(layer, slot));
+                    }
+                    auto& grp = out.hit_groups[gi];
+                    if (grp.n_toks < 8) {
+                        grp.tok_idx[grp.n_toks] = m;
+                        grp.weight[grp.n_toks]  = w;
+                        grp.slot_k[grp.n_toks]  = (uint8_t)k;
+                        grp.n_toks++;
+                    }
                 }
             } else {
                 stats_.gpu_misses++;
@@ -513,9 +559,13 @@ void ExpertCache::plan_batch(
         if (admit_hot || scratch_used >= n_scratch_slots_) {
             slot = best_cand;
             int32_t old_key = gpu_key_of_[slot];
-            if (old_key >= 0) gpu_slot_of_[old_key] = -1;
+            if (old_key >= 0) {
+                gpu_slot_of_[old_key] = -1;
+                out.slot_updates.push_back({old_key, -1});
+            }
             gpu_key_of_[slot] = key;
             gpu_slot_of_[key] = slot;
+            out.slot_updates.push_back({key, slot});
             gpu_epoch_[slot]  = cur_epoch_;
             lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, slot);
             is_hot_slot = true;
@@ -873,6 +923,7 @@ void ExpertCache::plan_batch_hybrid(
     out.miss_groups.clear();
     out.fetches.clear();
     out.cpu_groups.clear();
+    out.slot_updates.clear();
     out.gpu_slot_mask = ~0ULL;
     out.layer = layer;
 
@@ -975,6 +1026,7 @@ void ExpertCache::plan_batch_hybrid(
                 gpu_epoch_[best_cand] = cur_epoch_;
                 lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, best_cand);
                 cg.promote_gpu_slot = best_cand;
+                gpu_slot_table_dirty_ = true;
             }
         }
     }

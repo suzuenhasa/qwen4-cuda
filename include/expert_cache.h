@@ -110,19 +110,22 @@ public:
         std::vector<ExpertGroupTask> miss_groups;   // used in streaming PCIe mode
         std::vector<PendingFetch>    fetches;       // used in streaming PCIe mode
         std::vector<CpuExpertGroup>  cpu_groups;    // used in Hybrid AVX2 CPU-miss mode!
+        std::vector<SlotTableUpdate> slot_updates;  // stream-ordered GPU slot table updates
         uint64_t gpu_slot_mask = ~0ULL;             // bit (m*8 + k) == 1 if GPU computes slot (m, k)
         int layer = 0;
     };
 
     // Streaming PCIe mode (Aging-LFU Hot Cache + Cold Scratch Bypass + Optional Dual-Pipe CPU Co-Exec!)
     // coexec_cpu_max: 0 = pure PCIe, >0 = up to N cold 1-tok misses on CPU, <0 = adaptive balanced offload!
+    // skip_hit_groups: true when GPU-first overlapping hit launch already built/launched hit_groups on GPU!
     void plan_batch(
         int layer,
         const int32_t* h_topk_ids,
         const float*   h_topk_weights,
         int M, int K,
         ResolvedBatch& out,
-        int coexec_cpu_max = 0);
+        int coexec_cpu_max = 0,
+        bool skip_hit_groups = false);
 
     // Re-add execute_prefetch declaration alongside split zero-bubble co-execution
     void execute_prefetch(
@@ -181,6 +184,15 @@ public:
     }
     const int32_t* d_vram_slot_table(int layer) const {
         return d_vram_slot_table_ ? (d_vram_slot_table_ + (size_t)layer * n_experts_) : nullptr;
+    }
+    // Stream-ordered sparse GPU slot-table mirror updates (0 overhead when empty!)
+    void flush_slot_updates(const std::vector<SlotTableUpdate>& updates, cudaStream_t stream);
+    // Sync entire gpu_slot_of_ -> d_vram_slot_table_ when dirty (e.g., after hybrid async promotions)
+    bool is_gpu_slot_table_dirty() const { return gpu_slot_table_dirty_; }
+    void sync_gpu_slot_table_if_dirty(cudaStream_t stream);
+    void record_zero_sync_hits(uint64_t n_hits) {
+        stats_.total_lookups += n_hits;
+        stats_.gpu_hits      += n_hits;
     }
     const uint8_t* d_pool_base() const { return d_pool_; }
     size_t off_up() const { return off_up_; }
@@ -269,11 +281,15 @@ private:
     std::condition_variable  dma_ready_cv_;
     bool                     dma_ready_flag_ = false;
 
-    // LFU frequency counters + All-in-VRAM pinned tables
+    // LFU frequency counters + Live GPU slot-table mirror (40 KB VRAM, always synced!)
     std::vector<uint32_t> freq_;            // [n_layers * n_experts]
     bool     vram_only_mode_    = false;
     uint8_t* d_vram_mask_       = nullptr;  // [n_layers * n_experts]
     int32_t* d_vram_slot_table_ = nullptr;  // [n_layers * n_experts]
+    static constexpr int MAX_SLOT_UPDATES = 256;
+    SlotTableUpdate* h_slot_upd_pin_ = nullptr;
+    SlotTableUpdate* d_slot_upd_     = nullptr;
+    bool     gpu_slot_table_dirty_   = false;
 
     ExpertCacheStats stats_;
 
