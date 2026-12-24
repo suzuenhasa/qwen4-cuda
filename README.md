@@ -39,6 +39,24 @@ Without Windows WDDM overhead, about 1.0 GiB of extra GDDR6 is available for the
 
 On native Linux `v13` (`--profile`, `C=0.50`, 23 steps, 112.26 tok/s with per-layer sync), one speculative step averages `36.8 ms` total: `Embd/PLE 0.36 ms`, `Attn+HC 11.41 ms`, `Route 1.63 ms`, `MoE-Hit 9.86 ms` (down from `39.72 ms` in v10 and `13.87 ms` in v11), `MoE-Fetch+Wait 6.48 ms`, `LMHead 2.29 ms`, and `DFlash2 4.81 ms`.
 
+### Scaling to 12 GB VRAM: Native Linux (RTX 4070 12 GB `sm_89` + Ryzen 9 5900X, PCIe 4.0 x16)
+
+Built with `make ARCH=-arch=sm_89` (108/108 unit tests passing, 0 warnings). With 11.59 GiB free VRAM and 28.7 GiB free host RAM, 12 GB holds 82.3% of all `UD-IQ2_XS` experts (8,428/10,240) and 50.9% of all 4-bit `UD-IQ4_XS` experts (5,209/10,240) resident in GDDR6X, while pinning 100% of both quants in PCIe 4.0 host RAM (24.7 GB/s).
+
+| Quant | Mode (96 tok, warm unless noted) | Prefill (tok/s) | Decode (tok/s) | GPU Hit | PCIe Traffic | Speculative Accept | Greedy Match |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, GPU-only)** | **497.3** | **251.99** | **100.0%** | **0.00 GiB** | **4.13 tok/step (84.7%)** | **96/96 exact** |
+| `UD-IQ2_XS` | `--hybrid --dflash` (`C=0.50`, `K=7`) | 493.4 | 250.72 | 100.0% | 0.00 GiB | 4.13 tok/step (84.7%) | — |
+| `UD-IQ2_XS` | `--streaming --dflash` (`C=0.35`, GPU-only) | 497.6 | 241.28 | 100.0% | 0.00 GiB | 4.13 tok/step (74.2%) | 96/96 exact |
+| `UD-IQ2_XS` | `--streaming --dflash --casd` (GPU-only) | 498.0 | 236.85 | 100.0% | 0.01 GiB | 4.13 tok/step (77.4%) | 96/96 exact |
+| `UD-IQ2_XS` | `--streaming` (no drafter, `M=1` ref) | 469.6 | 95.74 | 100.0% | 0.00 GiB | — | Reference |
+| `UD-IQ2_XS` | `--streaming --dflash` (cold start, 6,107 disk reads) | 38.3 | 59.67 | 82.6% | 6.10 GiB | 4.13 tok/step (74.2%) | 96/96 exact |
+| **`UD-IQ4_XS`** | **`--hybrid --dflash` (`C=0.50`, `K=7`)** | **430.4** | **160.17** | **97.1%** | **0.06 GiB** | **3.19 tok/step (70.0%)** | — |
+| **`UD-IQ4_XS`** | **`--streaming --dflash` (`C=0.35`, GPU-only)** | **323.5** | **151.43** | **96.5%** | **2.94 GiB** | **2.88 tok/step (62.0%)** | **96/96 exact** |
+| `UD-IQ4_XS` | `--streaming --dflash --casd` (GPU-only) | 341.7 | 140.49 | 97.2% | 2.43 GiB | 2.88 tok/step (62.0%) | 96/96 exact |
+| `UD-IQ4_XS` | `--streaming` (no drafter, `M=1` ref) | 276.0 | 90.73 | 94.7% | 3.32 GiB | — | Reference |
+| `UD-IQ4_XS` | `--streaming --dflash` (cold start, 6,081 disk reads) | 21.4 | 36.01 | 82.8% | 10.48 GiB | 2.88 tok/step (62.0%) | 96/96 exact |
+
 ### WSL2 on Windows (RTX 2070 8 GB + Ryzen 7 2700X)
 
 WSL2 reserves ~1.2 GiB of VRAM for WDDM and caps pinned host memory at ~832 MiB (`dxgkrnl`), reducing cache hit rate and PCIe transfer speed compared to native Linux.
@@ -70,11 +88,19 @@ To measure performance without cache leakage across runs, `--bench-unseen` reset
 
 | Environment, Model & Mode | Policy | Unseen Decode (tok/s) | GPU Hit | Total PCIe / CPU Misses | Draft Accept | Greedy Match |
 |---|---|---:|---:|---:|---:|---|
-| Linux v13 `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 41.96 | 75.5% | 36.92 GiB | — | Reference |
-| Linux v13 `UD-IQ2_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 34.30 | 76.8% | 50.99 GiB | 28.2% | 384/384 exact |
-| **Linux v13 `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **59.14** | **72.7%** | **36.47 GiB** | **69.1%** | **384/384 exact** |
-| Linux v13 `UD-IQ2_XS` (`--streaming`) | `DFlash2` static `C=0.50` | 58.71 | 74.5% | 34.99 GiB | 73.9% | 384/384 exact |
-| **Linux v13 `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` `--casd` (cache-aware)** | **58.81** | **73.0%** | **36.69 GiB** | **70.7%** | **384/384 exact** |
+| Linux 4070 12 GB `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 95.63 | 97.7% | 3.39 GiB | — | Reference |
+| Linux 4070 12 GB `UD-IQ2_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 116.75 | 98.4% | 4.50 GiB | 28.2% | 384/384 exact |
+| **Linux 4070 12 GB `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **168.12** | **97.8%** | **3.47 GiB** | **69.1%** | **384/384 exact** |
+| Linux 4070 12 GB `UD-IQ2_XS` (`--streaming`) | `DFlash2` `--casd` (cache-aware) | 162.18 | 98.0% | 3.55 GiB | 56.7% | 384/384 exact |
+| Linux 4070 12 GB `UD-IQ4_XS` (`--streaming`) | No speculation (`M=1` ref) | 70.59 | 79.0% | 51.60 GiB | — | Reference |
+| Linux 4070 12 GB `UD-IQ4_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 63.83 | 82.0% | 69.60 GiB | 25.2% | 384/384 exact |
+| **Linux 4070 12 GB `UD-IQ4_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **92.80** | **79.0%** | **51.74 GiB** | **56.2%** | **384/384 exact** |
+| Linux 4070 12 GB `UD-IQ4_XS` (`--streaming`) | `DFlash2` `--casd` (cache-aware) | 92.10 | 78.3% | 52.07 GiB | 61.2% | 384/384 exact |
+| Linux 2070 8 GB `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 41.96 | 75.5% | 36.92 GiB | — | Reference |
+| Linux 2070 8 GB `UD-IQ2_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 34.30 | 76.8% | 50.99 GiB | 28.2% | 384/384 exact |
+| **Linux 2070 8 GB `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` static `C=0.35`** | **59.14** | **72.7%** | **36.47 GiB** | **69.1%** | **384/384 exact** |
+| Linux 2070 8 GB `UD-IQ2_XS` (`--streaming`) | `DFlash2` static `C=0.50` | 58.71 | 74.5% | 34.99 GiB | 73.9% | 384/384 exact |
+| **Linux 2070 8 GB `UD-IQ2_XS` (`--streaming`)** | **`DFlash2` `--casd` (cache-aware)** | **58.81** | **73.0%** | **36.69 GiB** | **70.7%** | **384/384 exact** |
 | WSL2 v12 `UD-IQ4_XS` (`--streaming`) | No speculation (`M=1` ref) | 9.16 | 49.4% | 125.50 GiB | — | Reference |
 | WSL2 v12 `UD-IQ4_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 6.75 | 47.2% | 193.41 GiB | 24.0% | 384/384 exact |
 | WSL2 v12 `UD-IQ4_XS` (`--streaming`) | `DFlash2` static `C=0.35` | 10.23 | 47.6% | 127.50 GiB | 55.1% | 384/384 exact |
