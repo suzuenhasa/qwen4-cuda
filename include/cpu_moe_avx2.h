@@ -35,5 +35,8 @@ void  dot2_iq4_xs_multi_avx2(const void* w0, const void* w1, const block_q8_1* x
                              const int32_t* tok_idx, int n_toks, int nb_x, int K,
                              float* out0, float* out1);
 void  dot_q4_K_multi_avx2(const void* w, const block_q8_1* x_contig, int n_toks, int nb_x, int K, float* out);
+// Unpack-once multi-token AVX2 dot for ALL quant types (tok_idx==nullptr -> contiguous tokens 0..n_toks-1!)
+void  dot_row_multi_avx2(GGMLType type, const void* w_row, const block_q8_1* x_base,
+                         const int32_t* tok_idx, int n_toks, int nb_x, int K, float* out);
 
 } // namespace cpu_moe

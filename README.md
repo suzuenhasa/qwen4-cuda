@@ -14,43 +14,52 @@
 
 ## Verified Solo RTX 2070 (8 GB, `sm_75`, PCIe 3.0 ×16) Benchmarks
 
-Model: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`: `20.52 GB` trunk+MTP + `11.52 GB` Engram table = `32.04 GB`) + `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (`161.9 MiB` VRAM), 8K context `--max-ctx 8192`.
+Models tested from `unsloth/Qwen4-35B-A3B-GGUF` (+ shared `11.52 GB` Engram table shard + `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` `161.9 MiB` VRAM, 8K context `--max-ctx 8192`):
+* **`UD-IQ2_XS`** (`12.95 GB` trunk + `11.52 GB` Engram = `24.47 GB`): High-precision `Q8_0/Q6_K/Q5_K/Q4_K/F16/BF16` backbone/Attn/Router/LMHead + mixed `IQ2_XS`/`IQ2_S`/`IQ3_XXS` routed experts (**`1.02 MiB` expert slot**, `-37%` vs 4-bit — fits **`43.9%`** of all 10,240 experts in 8 GB GDDR6 on Linux!).
+* **`UD-IQ4_XS`** (`20.52 GB` trunk + `11.52 GB` Engram = `32.04 GB`): Full 4-bit `IQ4_XS`/`Q4_K` routed experts (**`1.62 MiB` expert slot**).
 
-### Native Bare-Metal Linux (`RTX 2070` 8 GB + Xeon E5-1680 v3 8C, `100%` Pinned Tier-1.5, Cold Load `6.56 s`)
+### Native Bare-Metal Linux (`RTX 2070` 8 GB + Xeon E5-1680 v3 8C, `100%` Pinned Tier-1.5)
 
-Zero WSL2/WDDM overhead frees `~1.0 GiB` extra GDDR6 (**`2,775 / 10,240` = `4.40 GiB` Tier-1 VRAM**) and unlocks **`10,240 / 10,240` (`16.25 GiB`) 100% zero-copy `12 GB/s` pinned DMA**:
+Zero WSL2/WDDM overhead frees `~1.0 GiB` extra GDDR6 (**`4,498 / 10,240` = `43.9%`** of `UD-IQ2_XS` or **`2,775 / 10,240`** of `UD-IQ4_XS` in Tier-1 VRAM) and unlocks **`10,240 / 10,240` (`100%`) zero-copy `12 GB/s` pinned DMA**:
 
-| Mode (96 tok, warm, un-profiled) | Quality | Prefill (tok/s) | Decode (tok/s) | GPU Cache Hit | PCIe / 96 tok | Speculative Accept |
-|---|---|---:|---:|---:|---:|---:|
-| **v10 `--streaming --dflash` (Cold #1, `6,185` disk!)** | **Lossless 256-exp** | **40.8** | **32.24** | **67.4%** | **21.02 GiB** | **3.06 tok/step (57.9%)** |
-| **v10 `--streaming` (no drafter, 100% GPU)** | **Lossless 256-exp** | **67.4** | **31.75** | **79.3%** | **13.30 GiB** | — |
-| **v10 `--streaming --dflash` (`C=0.35`, 100% GPU)** | **Lossless (`96/96` bit-exact!)** | **71.8** | **38.51** | **82.4%** | **13.65 GiB** | **3.06 tok/step (57.9%)** |
-| **v10 `--streaming --dflash` (`C=0.50`, 100% GPU)** | **Lossless (`96/96` bit-exact!)** | **72.9** | **41.64** | **83.1%** | **12.00 GiB** | **2.80 tok/step (70.8%)** |
-| **v10 `--hybrid --dflash` (`C=0.50`, `K=5`)** | **Lossless 256-exp** | **73.6** | **47.16** | **83.7%** | **`0.00 GiB`!** | **2.64 tok/step (70.2%)** |
-| **v10 `--streaming --dflash --coexec auto` (`K=5`)** | **Lossless 256-exp** | **`97.1`** | **`50.31`** | **81.7%** | **6.16 GiB** | **3.33 tok/step (68.6%)** |
+| Version & Quant | Mode (96 tok, warm, un-profiled) | Quality | Prefill (tok/s) | Decode (tok/s) | GPU Hit | PCIe / 96 tok | Speculative Accept |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`v11` `UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, 100% GPU)** | **Lossless 256-exp (`96/96` bit-exact!)** | **`136.1`** | **`89.37`** | **`95.2%`** | **2.15 GiB** | **4.13 tok/step (84.7%)** |
+| **`v11` `UD-IQ2_XS`** | `--streaming --dflash` (`C=0.35`, 100% GPU) | Lossless 256-exp (`96/96` bit-exact!) | 126.7 | **82.08** | 93.8% | 2.90 GiB | 4.13 tok/step (73.5%) |
+| **`v11` `UD-IQ2_XS`** | `--streaming --dflash --coexec 3` (`C=0.35`) | Lossless 256-exp | 126.2 | **71.57** | 95.3% | 1.05 GiB | 3.96 tok/step (67.6%) |
+| **`v11` `UD-IQ2_XS`** | `--hybrid --dflash` (`C=0.50`, `K=5`) | Lossless 256-exp | 114.4 | **67.07** | 95.6% | **`0.20 GiB`** | 3.23 tok/step (76.1%) |
+| **`v11` `UD-IQ2_XS`** | `--streaming` (**no drafter**, 100% GPU) | Lossless 256-exp | 118.9 | **51.15** | 92.1% | 3.14 GiB | — |
+| **`v11` `UD-IQ2_XS`** | `--streaming --dflash` (**Cold #1**, `6,141` disk!) | Lossless 256-exp (`96/96` bit-exact!) | 23.1 | **42.51** | 78.8% | 7.61 GiB | 4.13 tok/step (73.5%) |
+| `v10` `UD-IQ4_XS` | `--streaming --dflash --coexec auto` (`K=5`) | Lossless 256-exp (4-bit) | 97.1 | **50.31** | 81.7% | 6.16 GiB | 3.33 tok/step (68.6%) |
+| `v10` `UD-IQ4_XS` | `--hybrid --dflash` (`C=0.50`, `K=5`) | Lossless 256-exp (4-bit) | 73.6 | **47.16** | 83.7% | `0.00 GiB` | 2.64 tok/step (70.2%) |
+| `v10` `UD-IQ4_XS` | `--streaming --dflash` (`C=0.50`, 100% GPU) | Lossless 4-bit (`96/96` bit-exact!) | 72.9 | **41.64** | 83.1% | 12.00 GiB | 2.80 tok/step (70.8%) |
+| `v10` `UD-IQ4_XS` | `--streaming` (no drafter, 100% GPU) | Lossless 256-exp (4-bit) | 67.4 | **31.75** | 79.3% | 13.30 GiB | — |
 
-### WSL2 Linux Desktop (`RTX 2070` 8 GB + Ryzen 7 2700X, `832 MiB` WSL2 Pinned Cap, Cold Load `~7.7 s`)
+### WSL2 Linux Desktop (`RTX 2070` 8 GB + Ryzen 7 2700X, `832 MiB` WSL2 Pinned Cap)
 
-| Mode (96 tok, warm, un-profiled) | Quality | Prefill (tok/s) | Decode (tok/s) | GPU Expert Cache Hit | PCIe / 96 tok | Speculative Accept |
-|---|---|---:|---:|---:|---:|---:|
-| Dense 27B/31B Q4 (PCIe ceiling) | Full | ~4–6 | ~1.0–2.0 | N/A | ~1,500 GiB | — |
-| `qwen4-cuda` v1 Cold (`/mnt/c` 9P) | Lossless 256-exp | 0.5 | 0.52 | 62.9% | 17.08 GiB | — |
-| `qwen4-cuda` v6 `--streaming --dflash` (C=0.35) | Lossless 256-exp | 21.6 | 15.69 | 74.5% | 16.97 GiB | 2.91 tok/step (61.8%) |
-| `qwen4-cuda` v6 `--hybrid --dflash` (C=0.35) | Lossless 256-exp | 10.2 | 9.41 | 67.3% | 2.09 GiB | 3.78 tok/step (72.1%) |
-| **v10 `--streaming` (no drafter, 100% GPU)** | **Lossless 256-exp** | **31.3** | **15.86–16.27** | **74.3%** | **16.61 GiB** | — |
-| **v10 `--streaming --dflash` (`C=0.50`, 100% GPU)** | **Lossless (`96/96` bit-exact!)** | **36.5** | **21.65** | **77.8%** | **15.48 GiB** | **2.80 tok/step (70.8%)** |
-| **v10 `--streaming --dflash --coexec auto` (`K=5`)** | **Lossless 256-exp** | **42.1** | **25.80** | **78.1%** | **7.20 GiB** | **2.97 tok/step (73.3%)** |
-| **v10 `--hybrid --dflash` (`C=0.35` steady)** | **Lossless 256-exp** | **61.9** | **27.49–29.25** | **78.8–80.4%** | **0.20 GiB (-99%!)** | **2.69–2.80 tok/step** |
-| **v10 `--hybrid --dflash` (`C=0.50`, `K=5/7`)** | **Lossless 256-exp** | **67.1–68.5** | **32.98–41.67** | **77.7–80.5%** | **0.05–0.08 GiB (-99.5%!)** | **3.50–3.80 tok/step (74–78%)** |
-| `--vram-only --mtp --draft-k 3` *(57/256 pruned)* | Degraded* | 84.0 | 36.13 | 100% (GPU-only) | 0.00 GiB | 3.00 tok/step |
+| Version & Quant | Mode (96 tok, warm, un-profiled) | Quality | Prefill (tok/s) | Decode (tok/s) | GPU Hit | PCIe / 96 tok | Speculative Accept |
+|---|---|---|---:|---:|---:|---:|---:|
+| Dense 27B/31B Q4 | PCIe streaming ceiling | Full | ~4–6 | ~1.0–2.0 | N/A | ~1,500 GiB | — |
+| `v1` `UD-IQ4_XS` | Cold (`/mnt/c` 9P) | Lossless 256-exp | 0.5 | 0.52 | 62.9% | 17.08 GiB | — |
+| `v6` `UD-IQ4_XS` | `--streaming --dflash` (`C=0.35`) | Lossless 256-exp | 21.6 | 15.69 | 74.5% | 16.97 GiB | 2.91 tok/step (61.8%) |
+| `v10` `UD-IQ4_XS` | `--streaming` (no drafter, 100% GPU) | Lossless 256-exp (4-bit) | 31.3 | 15.86–16.27 | 74.3% | 16.61 GiB | — |
+| `v10` `UD-IQ4_XS` | `--streaming --dflash` (`C=0.50`, 100% GPU) | Lossless 4-bit (`96/96` bit-exact!) | 36.5 | 21.65 | 77.8% | 15.48 GiB | 2.80 tok/step (70.8%) |
+| `v10` `UD-IQ4_XS` | `--hybrid --dflash` (`C=0.50`, `K=5/7`) | Lossless 256-exp (4-bit) | 67.1–68.5 | 32.98–41.67 | 77.7–80.5% | 0.05–0.08 GiB | 3.50–3.80 tok/step (74–78%) |
+| **`v11` `UD-IQ4_XS`** | `--streaming` (**no drafter**, 100% GPU) | Lossless 256-exp (4-bit) | 28.3 | **19.23** (`+21.2%` vs v10) | 75.8% | 15.17 GiB | — |
+| **`v11` `UD-IQ4_XS`** | **`--streaming --dflash` (`C=0.50`, 100% GPU)** | **Lossless 4-bit (`96/96` bit-exact!)** | **33.5** | **28.99** (`+33.9%` vs v10) | **79.1%** | **14.09 GiB** | **3.80 tok/step (72.9%)** |
+| **`v11` `UD-IQ4_XS`** | `--hybrid --dflash` (`C=0.50`, `K=7`) | Lossless 256-exp (4-bit) | 64.8–66.8 | **34.51** | 77.5% | **`0.18 GiB`** | 2.65 tok/step (67.0%) |
+| **`v11` `UD-IQ2_XS`** | `--streaming` (**no drafter**, 100% GPU) | Lossless 256-exp | 48.4 | **30.08** | 85.9% | 5.64 GiB | — |
+| **`v11` `UD-IQ2_XS`** | `--hybrid --dflash` (`C=0.50`, `K=7`) | Lossless 256-exp | **`74.0`** | **50.19** | 88.9% | **`0.12 GiB`** | 4.17 tok/step (85.9%) |
+| **`v11` `UD-IQ2_XS`** | **`--streaming --dflash` (`C=0.50`, 100% GPU)** | **Lossless 256-exp (`96/96` bit-exact!)** | **66.0** | **`52.14`** | **89.0%** | **4.54 GiB** | **4.13 tok/step (84.7%)** |
+| `--vram-only --mtp` *(57/256 pruned)* | Legacy pruned baseline | Degraded* | 84.0 | 36.13 | 100% | 0.00 GiB | 3.00 tok/step |
 
-> *\*Honest experimental finding:* In v10, **100% lossless all-256-expert execution (`41.67 tok/s` WSL2 Hybrid / `50.31 tok/s` bare-metal Linux Dual-Pipe CoExec, `47.16 tok/s` bare-metal Hybrid with `0.00 GiB` PCIe!) decisively beats our older lossy pruned `--vram-only` mode (`36.13 tok/s`)** while preserving full Qwen 4 quality! For **100% bit-exact (`96/96`) GPU-only greedy parity** against non-speculative standard decode, use `--streaming --dflash --dflash-conf 0.50` (`41.64 tok/s` native Linux / `21.65 tok/s` WSL2).
+> *\*Key finding:* **100% lossless all-256-expert GPU streaming (`89.37 tok/s` native Linux / `52.14 tok/s` WSL2 on `UD-IQ2_XS`, and `28.99–41.67 tok/s` on 4-bit `UD-IQ4_XS`) completely demolishes our legacy pruned `--vram-only` mode (`36.13 tok/s`)** while preserving **`96/96 (100% bit-exact)`** greedy parity against non-speculative standard decode and keeping all attention, GDN, router, Engram, and LM-head layers at high precision!
 
-### Kernel Verification (`make test` — 45 / 45 PASSED)
-* **All 5 Turing `__dp4a` 32-Lane Cooperative Superblock + 4-Superblock Bank-Conflict-Free `SmemBCF` / `SmemBCF_Q8` GPU Kernels** (`Q8_0`, `IQ4_XS` inline PTX `prmt.b32`, `Q4_K`, `Q5_K`, `Q6_K`) at `K=512` & `K=2048` (`M=1, 3, 4`): `0.21%–0.48%` relative L2 vs exact FP32 reference (`0 / 800,000` bit-exact `IQ4_NL` PTX decode, `6.86×` faster than divergent constant-cache LUT!).
+### Kernel Verification (`make test` — 82 / 82 PASSED)
+* **All 10 Turing `__dp4a` Cooperative Superblock + 4-Superblock Bank-Conflict-Free `SmemBCF` / `SmemBCF_Q8` GPU Kernels** (`Q8_0`, `IQ4_XS` inline PTX `prmt.b32`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q4_K`, `Q5_K`, `Q6_K`) at `K=512` & `K=2048` (`M=1, 3, 4`): `0.21%–0.48%` relative L2 vs exact FP32 reference (`0 / 800,000` bit-exact `IQ4_NL` PTX decode; **`rel_L2 = 0.000000`** GPU MoE BCF-SMEM vs CPU AVX2 on `IQ2_XS` & `IQ3_XXS`!).
 * **All 5 Inline `Q8_1` Epilogue Fused Kernels** (`hc_post_combine_rmsnorm_q8`, `hc_split_scale_silu_q8`, `hc_pre_gated_q8`, `gdn_norm_gated_q8`, `silu_mul_q8`): `max_q = 0` bit-exact vs unfused + `quantize_f32_to_q8_1`.
 * **Atomic-Free Deterministic SMEM-Staged MoE `down_proj` + `moe_reduce_shexp`:** `max_abs_diff = 3.05e-05` vs atomic reference, locking in **`96/96 (100% bit-exact)`** greedy parity across `M=1` vs `M=8` speculative verification.
-* **All 4 Ryzen `AVX2+FMA+F16C` (`VPSHUFB` + `vpmaddubsw`) Single-Row, 2-Row Shared-X & Unpack-Once Multi-Token CPU Kernels** (`IQ4_XS`, `Q4_K`, `Q5_K`, `Q8_0`): `0.00e+00` (`IQ4_XS`) / `7.63e-06` (`Q4_K`) vs single-row reference, with zero per-subblock horizontal reduction stalls (`_mm256_fmadd_ps(_mm256_cvtepi32_ps)`).
+* **All 9 `AVX2+FMA+F16C` Single-Row & Unpack-Once Multi-Token CPU Kernels** (`IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q4_K`, `Q5_K`, `Q8_0`): **`0.00e+00`** max abs diff (`IQ4_XS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`) / `7.63e-06` (`Q4_K`) vs single-row reference.
 * **FP32 / F16 / BF16 MatMul:** `0.000000` relative L2.
 * **Register-Tiled Gated DeltaNet & PLE Dilated Causal Conv (`M=4` vs `4×(M=1)`):** `0.00e+00` max abs diff.
 * **8-Warp Shared-KV INT8 + `__dp4a` GQA (8:1) FlashDecoding:** `0.00451` relative L2 (**`46.9 dB` SNR** vs exact FP32).
@@ -59,19 +68,23 @@ Zero WSL2/WDDM overhead frees `~1.0 GiB` extra GDDR6 (**`2,775 / 10,240` = `4.40
 
 ## Architecture & RTX 2070 (`sm_75`) Engineering Highlights
 
-1. **Three Selectable MoE Execution Engines (plus Adaptive Dual-Pipe `--coexec auto`):**
-   * **`--hybrid` (Fastest 100% Lossless — up to `41.67 tok/s` decode / `68.5 tok/s` prefill, `0.05–0.08 GiB` PCIe):** Computes cold GPU cache misses in-place across 8 physical CPU cores using **2-wave batched multi-expert, unpack-once multi-token AVX2+FMA** with zero per-subblock horizontal stalls and lock-free Tier-1.5/Tier-2 RAM resolution while the RTX 2070 executes Shared + Hit experts, returning only `8 KB/tok` over PCIe and promoting genuinely hot experts via **4-way Sampled Aging-LFU**.
-   * **`--streaming` (`21.65 tok/s` 100% GPU-only `96/96` bit-exact, or `25.80 tok/s` with `--coexec auto`):** 4-Tier GPU GDDR6 Aging-LFU Hot Cache + 48 non-polluting Cold Scratch bypass slots → Tier-1.5 Pinned RAM (up to **100% of all 10,240 experts** on bare-metal Linux, or `832 MiB` under WSL2's 1 GiB cap) → Tier-2 Host RAM (`posix_fadvise` zero-page-cache-duplication) → NVMe `pread`. Per-expert pipelined DMA + zero-bubble split `--coexec` overlaps GPU `hit_groups` + PCIe DMA + GPU `miss_groups` with CPU AVX2.
-   * **`--vram-only` (Zero-Sync All-in-VRAM Experimental Mode):** Permanently pins top calibrated experts in GDDR6 and builds grouped MoE tasks on-GPU with zero per-layer CPU sync (`84.0 tok/s` prefill, `36.13 tok/s` decode).
-2. **Inline PTX `prmt.b32` `IQ4_XS` + 4-Superblock Bank-Conflict-Free `SmemBCF` & `SmemBCF_Q8`:**
-   * Replaces quarter-rate divergent `__constant__` `c_kvalues_iq4nl[]` LUT fetches with Turing full-rate INT32 inline PTX `prmt.b32(0x80808080)` + `IMAD(0xFF)` + `LOP3` decoding (`30 → 206–300+ GB/s`), paired with Bank-Conflict-Free SoA shared memory across `IQ4_XS`, `Q4_K`, `Q5_K`, `Q6_K`, and all `302` `Q8_0` tensors.
-3. **Atomic-Free Deterministic MoE Reduction + Inline `Q8_1` Epilogue Fusions:**
-   * Writes each routed expert's weighted `down_proj` directly into a `512 KB` slot-indexed scratch buffer (`d_moe_part_[M][8][2048]`) with SMEM-staged `inter_q8` and sums in deterministic router-rank order `k = 0..7` inside `moe_reduce_shexp` — eliminating L2 `atomicAdd` serialization AND guaranteeing `96/96` bit-exact greedy parity.
-   * Fuses `Q8_1` quantization inline into `hc_post_combine_rmsnorm_q8`, `rmsnorm_grouped_q8`, `hc_split_scale_silu_q8`, `hc_pre_gated_q8`, `gdn_norm_gated_q8`, and `silu_mul_q8`, cutting ~390 kernel launches and global FP32 round-trips per step.
-4. **CUDA-Graphed DFlash2 Parallel Block-Diffusion Speculative Decoding (`--dflash`, 100% Lossless):**
-   * Captures the entire 5-layer `DFlash2DraftModel` + inline `Q8_1` dynamic convs + shared target `output.weight` LM head + GPU Top-16 + D2H copy into a static **`cudaGraphExec_t`** (1 launch instead of ~120 per step!) in `161.9 MiB` VRAM, paired with adaptive cumulative confidence truncation (`--dflash-conf 0.50`).
-5. **WSL2 / Bare-Metal Memory Safety Guards:**
-   * Queries `nvidia-smi` at startup to size Tier-1 VRAM against true physical free GDDR6 (preventing silent WDDM VRAM→RAM paging on WSL2), drops OS page cache via `posix_fadvise(POSIX_FADV_DONTNEED)` after expert `pread`s, and keeps host RAM swap-free.
+1. **v11 L1/Tex `__ldg` + Hardware `__popc` 2-bit/3-bit IQ Kernels (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`):**
+   * Stores all 5 GGML importance-quant grid tables in read-only global memory accessed via **`__ldg()` (L1/Texture cache)** instead of `__constant__` memory — eliminating 32-way constant-cache serialization on divergent warp lookups (`MoE-Hit` plunged **`39.72 → 13.87 ms`**, jumping bare-metal `UD-IQ2_XS` **`48.35 → 89.37 tok/s`**!).
+   * Replaces `ksigns_iq2xs` LUT reads with a single-instruction hardware parity bit (**`idx | ((__popc(idx) & 1u) << 7)`**) and applies packed 4-byte signs with a 5-instruction carry-free branchless sequence (`(0x80808080u - g4) ^ 0x80808080u`).
+   * Pairs with vectorized 3-instruction AVX2 `expand_32_signs_avx2` + unpack-once multi-token CPU kernels for `--hybrid` and `--coexec`.
+2. **v11 Dense Turing `sm_75` Kernel Rewrites + Per-Layer Static `cudaGraphExec_t`:**
+   * **`Q8_0` 2-lanes/block `coop16_q8_0_smem`** (`16 B/lane`, 4 `__dp4a`s accumulated in `int` per FP32 FMA via aligned `__funnelshift_r`) + **4-way Split-K `matmul_q8_0_splitk_kernel`** (`hc_down_inject` `260×8192`: `2.48 → 1.54 ms`, `117.4 GB/s`) + **32-rows/CTA SMEM `matmul_q6_K_smallk_kernel`** (`hc_up` `8192×256`: `2.37 → 1.25 ms`, `110.2 GB/s`).
+   * **Per-Layer Static CUDA Graphs:** Parameterizes all 4 QSA kernels with device-side `d_pos_dev_` and captures pure-GPU `attn_router_graphs_[il]`, `shexp_graphs_[il]`, and `lm_head_graphs_`, collapsing **`~1,040` kernel launches/step into `~81` graph launches** (`Attn+HC` dropped to **`9.7–10.0 ms`** on bare-metal RTX 2070, boosting pure-GPU `UD-IQ4_XS` `+33.9%` on WSL2 with zero quality loss!).
+3. **Three Selectable MoE Execution Engines (plus Adaptive Dual-Pipe `--coexec auto`):**
+   * **`--streaming` (`89.37 tok/s` native Linux / `52.14 tok/s` WSL2 on `UD-IQ2_XS`; `28.99–41.64 tok/s` on `UD-IQ4_XS`, `96/96` bit-exact):** 4-Tier GPU GDDR6 Aging-LFU Hot Cache + 48 non-polluting Cold Scratch bypass slots → Tier-1.5 Pinned RAM (`100%` of all 10,240 experts on bare-metal Linux, `832 MiB` on WSL2) → Tier-2 Host RAM → NVMe `pread`.
+   * **`--hybrid` (Up to `67.07 tok/s` Linux / `50.19 tok/s` WSL2 on `UD-IQ2_XS`; `47.16 tok/s` Linux / `41.67 tok/s` WSL2 on `UD-IQ4_XS`, `0.00–0.20 GiB` PCIe):** Computes cold GPU cache misses in-place across 8 physical CPU cores using **2-wave batched multi-expert, unpack-once multi-token AVX2+FMA** while the RTX 2070 executes Shared + Hit experts, with a race-free 2-pass batch planner (`plan_batch_hybrid`) and **4-way Sampled Aging-LFU** promotion.
+   * **`--vram-only` (Zero-Sync All-in-VRAM Experimental Mode):** Permanently pins top calibrated experts in GDDR6 (`84.0 tok/s` prefill, `36.13 tok/s` decode).
+4. **Inline PTX `prmt.b32` `IQ4_XS` + 4-Superblock Bank-Conflict-Free `SmemBCF` & `SmemBCF_Q8`:**
+   * Replaces quarter-rate divergent `__constant__` `c_kvalues_iq4nl[]` LUT fetches with Turing full-rate INT32 inline PTX `prmt.b32(0x80808080)` + `IMAD(0xFF)` + `LOP3` decoding (`30 → 206–300+ GB/s`).
+5. **Atomic-Free Deterministic MoE Reduction + Inline `Q8_1` Epilogue Fusions + CUDA-Graphed DFlash2:**
+   * Writes each routed expert's weighted `down_proj` directly into a `512 KB` slot-indexed scratch buffer (`d_moe_part_[M][8][2048]`) and reduces deterministically in router-rank order `k = 0..7` (`96/96` bit-exact parity).
+   * Captures the entire 5-layer `DFlash2DraftModel` + shared LM head + GPU Top-16 into a static **`cudaGraphExec_t`** (`161.9 MiB` VRAM) with adaptive cumulative confidence truncation (`--dflash-conf 0.50`).
+   * Queries `nvidia-smi` at startup to size Tier-1 VRAM against true physical free GDDR6 (preventing silent WDDM VRAM→RAM paging on WSL2) and drops OS page cache via `posix_fadvise(POSIX_FADV_DONTNEED)`.
 
 ---
 
@@ -81,28 +94,31 @@ Zero WSL2/WDDM overhead frees `~1.0 GiB` extra GDDR6 (**`2,775 / 10,240` = `4.40
 make -j8 all
 make test
 
-# Fastest 100% lossless interactive chat (Hybrid 2-wave AVX2 + DFlash2, 33-41.7 tok/s, 0.08 GiB PCIe!)
+# Peak speed 100% GPU-only bit-exact chat (UD-IQ2_XS: 89.4 tok/s Linux / 52.1 tok/s WSL2, 96/96 parity!)
+./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
+  --engram /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
+  --chat --streaming --dflash-conf 0.50 --max-ctx 8192
+
+# 4-bit UD-IQ4_XS lossless Hybrid chat (47.2 tok/s Linux / 34.5-41.7 tok/s WSL2, ~0.1 GiB PCIe!)
 ./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
   --chat --hybrid --dflash-conf 0.50 --max-ctx 8192
-
-# 100% GPU-only bit-exact streaming chat (96/96 parity, 21.65 tok/s; add --coexec auto for 25.8 tok/s!)
-./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
-  --chat --streaming --dflash-conf 0.50 --max-ctx 8192
 
 # Built-in MTP lossless chat (no extra drafter file needed)
 ./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --chat --hybrid --mtp --draft-k 3 --max-ctx 8192
 
 # Full RTX 2070 benchmark suite (Standard vs Streaming vs CoExec vs Hybrid + Bit-Exact Parity)
-./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
+  --engram /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
   --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
   --max-ctx 8192 --max-tokens 96 --bench
 
 # OpenAI-compatible HTTP server (/v1/chat/completions)
-./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf --hybrid --dflash-conf 0.50 --serve 8080
+./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
+  --engram /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf --streaming --dflash-conf 0.50 --serve 8080
 ```
 
 ---

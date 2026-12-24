@@ -53,6 +53,21 @@ static bool test_quant_matmul(GGMLType wtype, int M, int N, int K) {
     } else if (wtype == GGML_TYPE_IQ4_XS) {
         auto* blks = (block_iq4_xs*)h_w.data();
         for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.005f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ2_XXS) {
+        auto* blks = (block_iq2_xxs*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ2_XS) {
+        auto* blks = (block_iq2_xs*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ2_S) {
+        auto* blks = (block_iq2_s*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ3_XXS) {
+        auto* blks = (block_iq3_xxs*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ3_S) {
+        auto* blks = (block_iq3_s*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
     } else if (wtype == GGML_TYPE_Q4_K) {
         auto* blks = (block_q4_K*)h_w.data();
         for (int i = 0; i < N * (K / 256); ++i) {
@@ -341,6 +356,21 @@ static bool test_cpu_avx2_quant_dot(GGMLType wtype, int N, int K) {
     } else if (wtype == GGML_TYPE_IQ4_XS) {
         auto* blks = (block_iq4_xs*)h_w.data();
         for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.005f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ2_XXS) {
+        auto* blks = (block_iq2_xxs*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ2_XS) {
+        auto* blks = (block_iq2_xs*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ2_S) {
+        auto* blks = (block_iq2_s*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ3_XXS) {
+        auto* blks = (block_iq3_xxs*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+    } else if (wtype == GGML_TYPE_IQ3_S) {
+        auto* blks = (block_iq3_s*)h_w.data();
+        for (int i = 0; i < N * (K / 256); ++i) blks[i].d = f32_to_f16_host(0.01f * (1 + (i % 5)));
     } else if (wtype == GGML_TYPE_Q4_K) {
         auto* blks = (block_q4_K*)h_w.data();
         for (int i = 0; i < N * (K / 256); ++i) {
@@ -648,17 +678,124 @@ static bool test_v95_multi_avx2_unpack_once() {
     return ok;
 }
 
+static bool test_v11_iq_multi_and_moe() {
+    // Verify dot_row_multi_avx2 AND batched GPU MoE BCF-SMEM (gate+up+SiLU+down_part) on ALL 5 new IQ2/IQ3 types!
+    const int M = 4, K = 2048, inter = 512, D = 2048;
+    std::mt19937 rng(11000);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_real_distribution<float> f_dist(-1.0f, 1.0f);
+
+    bool all_ok = true;
+    for (GGMLType t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
+        // 1. CPU AVX2 multi-token vs single-token exactness
+        size_t rb = ggml_row_nbytes(t, 512);
+        std::vector<uint8_t> w(rb * 8);
+        for (auto& b : w) b = (uint8_t)byte_dist(rng);
+        for (int i = 0; i < 8 * 2; ++i) {
+            uint16_t d = f32_to_f16_host(0.01f * (1 + (i % 5)));
+            std::memcpy(w.data() + (size_t)i * ggml_type_byte_size(t), &d, 2);
+        }
+        std::vector<float> hx(M * 512);
+        for (auto& v : hx) v = f_dist(rng);
+        std::vector<block_q8_1> xq(M * 16);
+        cpu_moe::quantize_f32_to_q8_1_cpu(hx.data(), xq.data(), M, 512);
+        int32_t ti[4] = {0, 2, 3, 1};
+        float md_cpu = 0.0f;
+        for (int r = 0; r < 8; ++r) {
+            float mv[4];
+            cpu_moe::dot_row_multi_avx2(t, w.data() + r * rb, xq.data(), ti, 4, 16, 512, mv);
+            for (int j = 0; j < 4; ++j) {
+                float ref = cpu_moe::dot_row_avx2(t, w.data() + r * rb, xq.data() + ti[j] * 16, 512);
+                md_cpu = std::max(md_cpu, std::fabs(mv[j] - ref));
+            }
+        }
+        bool ok_c = (md_cpu < 1e-5f);
+        all_ok &= ok_c;
+        std::printf("  [v11 AVX2 multi %-7s] max_abs_diff = %.2e -> %s\n", ggml_type_name(t), md_cpu, ok_c ? "PASS" : "FAIL");
+    }
+
+    // 2. GPU batched MoE Phase 1 (BCF-SMEM gate+up+SiLU) + Phase 2 (down_part) on IQ2_XS + IQ3_XXS vs CPU reference!
+    for (GGMLType t : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS}) {
+        size_t g_rb = ggml_row_nbytes(t, K);
+        size_t d_rb = ggml_row_nbytes(t, inter);
+        std::vector<uint8_t> hg(g_rb * inter), hu(g_rb * inter), hd(d_rb * D);
+        for (auto& b : hg) b = (uint8_t)byte_dist(rng);
+        for (auto& b : hu) b = (uint8_t)byte_dist(rng);
+        for (auto& b : hd) b = (uint8_t)byte_dist(rng);
+        size_t bsz = ggml_type_byte_size(t);
+        uint16_t d1 = f32_to_f16_host(0.01f);
+        for (size_t off = 0; off < hg.size(); off += bsz) std::memcpy(hg.data() + off, &d1, 2);
+        for (size_t off = 0; off < hu.size(); off += bsz) std::memcpy(hu.data() + off, &d1, 2);
+        for (size_t off = 0; off < hd.size(); off += bsz) std::memcpy(hd.data() + off, &d1, 2);
+
+        std::vector<float> hx(M * K);
+        for (auto& v : hx) v = f_dist(rng);
+        std::vector<block_q8_1> xq_cpu(M * (K / 32));
+        cpu_moe::quantize_f32_to_q8_1_cpu(hx.data(), xq_cpu.data(), M, K);
+
+        // CPU reference for 1 expert shared by 3 tokens {0, 2, 3}
+        int32_t ti[3] = {0, 2, 3};
+        float wt[3] = {0.5f, 0.3f, 0.2f};
+        std::vector<float> ref_out(M * D, 0.0f);
+        cpu_moe::run_expert_avx2(hg.data(), t, hu.data(), t, hd.data(), t,
+                                 xq_cpu.data(), ti, wt, 3, K, inter, D, ref_out.data(),
+                                 [](int n, const std::function<void(int)>& fn){ for (int i = 0; i < n; ++i) fn(i); });
+
+        uint8_t *dg, *du, *dd;
+        float *dx, *dpart;
+        block_q8_1 *dxq, *diq;
+        ExpertGroupTask* dgrp;
+        CUDA_CHECK(cudaMalloc(&dg, hg.size())); CUDA_CHECK(cudaMemcpy(dg, hg.data(), hg.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&du, hu.size())); CUDA_CHECK(cudaMemcpy(du, hu.data(), hu.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dd, hd.size())); CUDA_CHECK(cudaMemcpy(dd, hd.data(), hd.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dx, hx.size() * 4)); CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dxq, (size_t)M * (K / 32) * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&diq, 3 * (inter / 32) * sizeof(block_q8_1)));
+        CUDA_CHECK(cudaMalloc(&dpart, (size_t)M * 8 * D * 4));
+        CUDA_CHECK(cudaMemset(dpart, 0, (size_t)M * 8 * D * 4));
+        CUDA_CHECK(cudaMalloc(&dgrp, sizeof(ExpertGroupTask)));
+
+        ExpertGroupTask grp{};
+        grp.gate_ptr = dg; grp.up_ptr = du; grp.down_ptr = dd;
+        grp.gate_type = t; grp.up_type = t; grp.down_type = t;
+        grp.n_toks = 3; grp.inter_base = 0;
+        for (int i = 0; i < 3; ++i) { grp.tok_idx[i] = ti[i]; grp.weight[i] = wt[i]; grp.slot_k[i] = 0; }
+        CUDA_CHECK(cudaMemcpy(dgrp, &grp, sizeof(grp), cudaMemcpyHostToDevice));
+
+        q4k::quantize_f32_to_q8_1(dx, dxq, M, K, 0);
+        q4k::moe_batched_gate_up_silu_q8(dgrp, 1, nullptr, dxq, diq, K, inter, 0);
+        q4k::moe_batched_down_part(dgrp, 1, nullptr, diq, dpart, inter, D, 8, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> hpart(M * 8 * D);
+        CUDA_CHECK(cudaMemcpy(hpart.data(), dpart, hpart.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<float> got_out(M * D, 0.0f);
+        for (int i = 0; i < 3; ++i) {
+            std::memcpy(got_out.data() + ti[i] * D, hpart.data() + (ti[i] * 8 + 0) * D, D * 4);
+        }
+        cudaFree(dg); cudaFree(du); cudaFree(dd); cudaFree(dx); cudaFree(dxq); cudaFree(diq); cudaFree(dpart); cudaFree(dgrp);
+
+        float rel = rel_l2_err(ref_out, got_out);
+        bool ok_g = (rel < 0.005f);
+        all_ok &= ok_g;
+        std::printf("  [v11 GPU MoE BCF %-7s vs AVX2] rel_L2 = %.6f -> %s\n", ggml_type_name(t), rel, ok_g ? "PASS" : "FAIL");
+    }
+    return all_ok;
+}
+
 int main() {
     std::printf("=== qwen4-cuda Kernel Mathematical Verification Suite ===\n");
     bool all_ok = true;
-    for (GGMLType t : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K,
+    for (GGMLType t : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+                       GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q4_K,
                        GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_BF16,
                        GGML_TYPE_F16, GGML_TYPE_F32}) {
         all_ok &= test_quant_matmul(t, 1, 64, 512);
         all_ok &= test_quant_matmul(t, 4, 64, 512);
     }
     // Verify 4-superblock SmemBCF + PTX PRMT fast paths (K=2048 -> nb_w=8 >= 4) at M=1,3,4!
-    for (GGMLType t : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K,
+    for (GGMLType t : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+                       GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q4_K,
                        GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         all_ok &= test_quant_matmul(t, 1, 64, 2048);
         all_ok &= test_quant_matmul(t, 3, 64, 2048);
@@ -667,12 +804,15 @@ int main() {
     all_ok &= test_deltanet_batch_equivalence();
     all_ok &= test_ple_dilated_conv_equivalence();
     all_ok &= test_gqa_i8_flash_decoding();
-    for (GGMLType t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
+    for (GGMLType t : {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+                       GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                       GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
         all_ok &= test_cpu_avx2_quant_dot(t, 64, 512);
     }
     all_ok &= test_v9_fused_q8_kernels();
     all_ok &= test_v9_deterministic_moe_down();
     all_ok &= test_v95_multi_avx2_unpack_once();
+    all_ok &= test_v11_iq_multi_and_moe();
 
     std::printf("=== RESULT: %s ===\n", all_ok ? "ALL TESTS PASSED!" : "FAILURE DETECTED!");
     return all_ok ? 0 : 1;

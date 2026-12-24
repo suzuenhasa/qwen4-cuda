@@ -402,10 +402,12 @@ void ExpertCache::plan_batch(
                     out.hit_groups.push_back(make_group_template(layer, slot));
                 }
                 auto& grp = out.hit_groups[gi];
-                grp.tok_idx[grp.n_toks] = m;
-                grp.weight[grp.n_toks]  = w;
-                grp.slot_k[grp.n_toks]  = (uint8_t)k;
-                grp.n_toks++;
+                if (grp.n_toks < 8) {
+                    grp.tok_idx[grp.n_toks] = m;
+                    grp.weight[grp.n_toks]  = w;
+                    grp.slot_k[grp.n_toks]  = (uint8_t)k;
+                    grp.n_toks++;
+                }
             } else {
                 stats_.gpu_misses++;
                 int16_t ui = uniq_miss_idx[exp];
@@ -416,10 +418,12 @@ void ExpertCache::plan_batch(
                     umiss[ui].n_toks = 0;
                 }
                 auto& um = umiss[ui];
-                um.tok_idx[um.n_toks] = m;
-                um.weight[um.n_toks]  = w;
-                um.slot_k[um.n_toks]  = (uint8_t)k;
-                um.n_toks++;
+                if (um.n_toks < 8) {
+                    um.tok_idx[um.n_toks] = m;
+                    um.weight[um.n_toks]  = w;
+                    um.slot_k[um.n_toks]  = (uint8_t)k;
+                    um.n_toks++;
+                }
             }
         }
     }
@@ -866,12 +870,14 @@ void ExpertCache::plan_batch_hybrid(
     std::memset(hit_gidx, -1, sizeof(hit_gidx));
     std::memset(cpu_gidx, -1, sizeof(cpu_gidx));
 
+    // Pass 1: Group ALL GPU hits (pinning cur_epoch_ so misses cannot evict them!)
+    // and ALL misses into cpu_groups WITHOUT mutating gpu_slot_of_ mid-batch!
     for (int m = 0; m < M; ++m) {
         for (int k = 0; k < K; ++k) {
             int exp = h_topk_ids[m * K + k];
             float w = h_topk_weights[m * K + k];
             int key = layer * n_experts_ + exp;
-            uint32_t f = ++freq_[key];
+            ++freq_[key];
             stats_.total_lookups++;
 
             int slot = gpu_slot_of_[key];
@@ -886,10 +892,12 @@ void ExpertCache::plan_batch_hybrid(
                     out.hit_groups.push_back(make_group_template(layer, slot));
                 }
                 auto& grp = out.hit_groups[gi];
-                grp.tok_idx[grp.n_toks] = m;
-                grp.weight[grp.n_toks]  = w;
-                grp.slot_k[grp.n_toks]  = (uint8_t)k;
-                grp.n_toks++;
+                if (grp.n_toks < 8) {
+                    grp.tok_idx[grp.n_toks] = m;
+                    grp.weight[grp.n_toks]  = w;
+                    grp.slot_k[grp.n_toks]  = (uint8_t)k;
+                    grp.n_toks++;
+                }
             } else {
                 stats_.gpu_misses++;
                 out.gpu_slot_mask &= ~(1ULL << (m * K + k));
@@ -901,45 +909,52 @@ void ExpertCache::plan_batch_hybrid(
                     cg.exp = exp;
                     cg.n_toks = 0;
                     cg.promote_gpu_slot = -1;
-
-                    // 4-Way Sampled Aging-LFU admission: pick coldest victim among 4 LRU tail candidates!
-                    int32_t best_cand = -1;
-                    uint32_t best_vf = UINT32_MAX;
-                    int32_t s = gpu_lru_tail_;
-                    int sampled = 0;
-                    while (s >= 0 && sampled < 4) {
-                        if (gpu_epoch_[s] != cur_epoch_) {
-                            int32_t ok = gpu_key_of_[s];
-                            uint32_t vf = (ok < 0) ? 0u : freq_[ok];
-                            if (vf < best_vf) {
-                                best_vf = vf;
-                                best_cand = s;
-                                if (vf == 0u) break;
-                            }
-                            sampled++;
-                        }
-                        s = gpu_prev_[s];
-                    }
-                    if (best_cand >= 0) {
-                        int old_key = gpu_key_of_[best_cand];
-                        bool is_empty = (old_key < 0);
-                        bool hotter = is_empty || (f >= lfu_promote_thresh && f >= best_vf);
-                        if (hotter) {
-                            if (old_key >= 0) gpu_slot_of_[old_key] = -1;
-                            gpu_key_of_[best_cand] = key;
-                            gpu_slot_of_[key] = best_cand;
-                            gpu_epoch_[best_cand] = cur_epoch_;
-                            lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, best_cand);
-                            cg.promote_gpu_slot = best_cand;
-                        }
-                    }
                     out.cpu_groups.push_back(cg);
                 }
                 auto& cg = out.cpu_groups[gi];
-                cg.tok_idx[cg.n_toks] = m;
-                cg.weight[cg.n_toks]  = w;
-                cg.slot_k[cg.n_toks]  = (uint8_t)k;
-                cg.n_toks++;
+                if (cg.n_toks < 8) {
+                    cg.tok_idx[cg.n_toks] = m;
+                    cg.weight[cg.n_toks]  = w;
+                    cg.slot_k[cg.n_toks]  = (uint8_t)k;
+                    cg.n_toks++;
+                }
+            }
+        }
+    }
+
+    // Pass 2: 4-Way Sampled Aging-LFU background promotion for missed experts!
+    // Executed strictly AFTER Pass 1 so no same-batch token ever reads an in-flight/unfilled slot!
+    for (auto& cg : out.cpu_groups) {
+        int key = layer * n_experts_ + cg.exp;
+        uint32_t f = freq_[key];
+        int32_t best_cand = -1;
+        uint32_t best_vf = UINT32_MAX;
+        int32_t s = gpu_lru_tail_;
+        int sampled = 0;
+        while (s >= 0 && sampled < 4) {
+            if (gpu_epoch_[s] != cur_epoch_) {
+                int32_t ok = gpu_key_of_[s];
+                uint32_t vf = (ok < 0) ? 0u : freq_[ok];
+                if (vf < best_vf) {
+                    best_vf = vf;
+                    best_cand = s;
+                    if (vf == 0u) break;
+                }
+                sampled++;
+            }
+            s = gpu_prev_[s];
+        }
+        if (best_cand >= 0) {
+            int old_key = gpu_key_of_[best_cand];
+            bool is_empty = (old_key < 0);
+            bool hotter = is_empty || (f >= lfu_promote_thresh && f >= best_vf);
+            if (hotter) {
+                if (old_key >= 0) gpu_slot_of_[old_key] = -1;
+                gpu_key_of_[best_cand] = key;
+                gpu_slot_of_[key] = best_cand;
+                gpu_epoch_[best_cand] = cur_epoch_;
+                lru_touch(gpu_prev_, gpu_next_, gpu_lru_head_, gpu_lru_tail_, best_cand);
+                cg.promote_gpu_slot = best_cand;
             }
         }
     }
@@ -1054,14 +1069,15 @@ void ExpertCache::execute_cpu_misses_avx2(
                 }
             }
         } else {
+            float gv[8], uv[8];
             for (int r = r0; r < r1; ++r) {
-                const uint8_t* gw = base + (size_t)r * gate_rb;
-                const uint8_t* uw = base + off_up_ + (size_t)r * up_rb;
+                cpu_moe::dot_row_multi_avx2(s.gate_type, base + (size_t)r * gate_rb,
+                                            h_x_q8, cg.tok_idx, cg.n_toks, nb_x, K_dim, gv);
+                cpu_moe::dot_row_multi_avx2(s.up_type, base + off_up_ + (size_t)r * up_rb,
+                                            h_x_q8, cg.tok_idx, cg.n_toks, nb_x, K_dim, uv);
                 for (int t = 0; t < cg.n_toks; ++t) {
-                    const block_q8_1* xt = h_x_q8 + (size_t)cg.tok_idx[t] * nb_x;
-                    float g = cpu_moe::dot_row_avx2(s.gate_type, gw, xt, K_dim);
-                    float u = cpu_moe::dot_row_avx2(s.up_type,   uw, xt, K_dim);
-                    coexec_inter_f32_[(size_t)(pb + t) * inter_dim + r] = (g / (1.0f + std::exp(-g))) * u;
+                    float g = gv[t];
+                    coexec_inter_f32_[(size_t)(pb + t) * inter_dim + r] = (g / (1.0f + std::exp(-g))) * uv[t];
                 }
             }
         }
@@ -1097,11 +1113,12 @@ void ExpertCache::execute_cpu_misses_avx2(
                     }
                 }
             } else {
+                float vals[8];
                 for (int r = r0; r < r1; ++r) {
-                    const uint8_t* dw = down_base + (size_t)r * down_rb;
+                    cpu_moe::dot_row_multi_avx2(s.down_type, down_base + (size_t)r * down_rb,
+                                                iq_base, nullptr, cg.n_toks, nb_i, inter_dim, vals);
                     for (int t = 0; t < cg.n_toks; ++t) {
-                        float v = cpu_moe::dot_row_avx2(s.down_type, dw, iq_base + (size_t)t * nb_i, inter_dim);
-                        h_cpu_out[(size_t)cg.tok_idx[t] * D_dim + r] += v * cg.weight[t];
+                        h_cpu_out[(size_t)cg.tok_idx[t] * D_dim + r] += vals[t] * cg.weight[t];
                     }
                 }
             }

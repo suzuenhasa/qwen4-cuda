@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cmath>
 #include <cstring>
+#include "iq_tables.h"
 
 // Exact GGML quantization types & block layouts used by Qwen4-35B-A3B GGUF
 // Matching llama.cpp ggml-common.h bit-for-bit.
@@ -107,58 +108,109 @@ struct block_iq4_xs {
 };
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs size");
 
+struct block_iq2_xxs {
+    uint16_t d;
+    uint16_t qs[QK_K / 8];
+};
+static_assert(sizeof(block_iq2_xxs) == 66, "block_iq2_xxs size");
+
+struct block_iq2_xs {
+    uint16_t d;
+    uint16_t qs[QK_K / 8];
+    uint8_t  scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq2_xs) == 74, "block_iq2_xs size");
+
+struct block_iq2_s {
+    uint16_t d;
+    uint8_t  qs[QK_K / 4];
+    uint8_t  qh[QK_K / 32];
+    uint8_t  scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq2_s) == 82, "block_iq2_s size");
+
+struct block_iq3_xxs {
+    uint16_t d;
+    uint8_t  qs[3 * QK_K / 8];
+};
+static_assert(sizeof(block_iq3_xxs) == 98, "block_iq3_xxs size");
+
+struct block_iq3_s {
+    uint16_t d;
+    uint8_t  qs[QK_K / 4];
+    uint8_t  qh[QK_K / 32];
+    uint8_t  signs[QK_K / 8];
+    uint8_t  scales[QK_K / 64];
+};
+static_assert(sizeof(block_iq3_s) == 110, "block_iq3_s size");
+
 static constexpr int8_t KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
 inline size_t ggml_type_block_size(GGMLType t) {
     switch (t) {
-        case GGML_TYPE_F32:    return 1;
-        case GGML_TYPE_F16:    return 1;
-        case GGML_TYPE_BF16:   return 1;
-        case GGML_TYPE_Q8_0:   return 32;
-        case GGML_TYPE_Q8_1:   return 32;
-        case GGML_TYPE_IQ4_NL: return 32;
-        case GGML_TYPE_Q4_K:   return 256;
-        case GGML_TYPE_Q5_K:   return 256;
-        case GGML_TYPE_Q6_K:   return 256;
-        case GGML_TYPE_Q8_K:   return 256;
-        case GGML_TYPE_IQ4_XS: return 256;
-        default:               return 1;
+        case GGML_TYPE_F32:     return 1;
+        case GGML_TYPE_F16:     return 1;
+        case GGML_TYPE_BF16:    return 1;
+        case GGML_TYPE_Q8_0:    return 32;
+        case GGML_TYPE_Q8_1:    return 32;
+        case GGML_TYPE_IQ4_NL:  return 32;
+        case GGML_TYPE_Q4_K:    return 256;
+        case GGML_TYPE_Q5_K:    return 256;
+        case GGML_TYPE_Q6_K:    return 256;
+        case GGML_TYPE_Q8_K:    return 256;
+        case GGML_TYPE_IQ4_XS:  return 256;
+        case GGML_TYPE_IQ2_XXS: return 256;
+        case GGML_TYPE_IQ2_XS:  return 256;
+        case GGML_TYPE_IQ2_S:   return 256;
+        case GGML_TYPE_IQ3_XXS: return 256;
+        case GGML_TYPE_IQ3_S:   return 256;
+        default:                return 1;
     }
 }
 
 inline size_t ggml_type_byte_size(GGMLType t) {
     switch (t) {
-        case GGML_TYPE_F32:    return 4;
-        case GGML_TYPE_F16:    return 2;
-        case GGML_TYPE_BF16:   return 2;
-        case GGML_TYPE_Q8_0:   return sizeof(block_q8_0);
-        case GGML_TYPE_Q8_1:   return sizeof(block_q8_1);
-        case GGML_TYPE_IQ4_NL: return sizeof(block_iq4_nl);
-        case GGML_TYPE_Q4_K:   return sizeof(block_q4_K);
-        case GGML_TYPE_Q5_K:   return sizeof(block_q5_K);
-        case GGML_TYPE_Q6_K:   return sizeof(block_q6_K);
-        case GGML_TYPE_Q8_K:   return sizeof(block_q8_K);
-        case GGML_TYPE_IQ4_XS: return sizeof(block_iq4_xs);
-        default:               return 0;
+        case GGML_TYPE_F32:     return 4;
+        case GGML_TYPE_F16:     return 2;
+        case GGML_TYPE_BF16:    return 2;
+        case GGML_TYPE_Q8_0:    return sizeof(block_q8_0);
+        case GGML_TYPE_Q8_1:    return sizeof(block_q8_1);
+        case GGML_TYPE_IQ4_NL:  return sizeof(block_iq4_nl);
+        case GGML_TYPE_Q4_K:    return sizeof(block_q4_K);
+        case GGML_TYPE_Q5_K:    return sizeof(block_q5_K);
+        case GGML_TYPE_Q6_K:    return sizeof(block_q6_K);
+        case GGML_TYPE_Q8_K:    return sizeof(block_q8_K);
+        case GGML_TYPE_IQ4_XS:  return sizeof(block_iq4_xs);
+        case GGML_TYPE_IQ2_XXS: return sizeof(block_iq2_xxs);
+        case GGML_TYPE_IQ2_XS:  return sizeof(block_iq2_xs);
+        case GGML_TYPE_IQ2_S:   return sizeof(block_iq2_s);
+        case GGML_TYPE_IQ3_XXS: return sizeof(block_iq3_xxs);
+        case GGML_TYPE_IQ3_S:   return sizeof(block_iq3_s);
+        default:                return 0;
     }
 }
 
 inline const char* ggml_type_name(GGMLType t) {
     switch (t) {
-        case GGML_TYPE_F32:    return "F32";
-        case GGML_TYPE_F16:    return "F16";
-        case GGML_TYPE_BF16:   return "BF16";
-        case GGML_TYPE_Q8_0:   return "Q8_0";
-        case GGML_TYPE_Q8_1:   return "Q8_1";
-        case GGML_TYPE_IQ4_NL: return "IQ4_NL";
-        case GGML_TYPE_Q4_K:   return "Q4_K";
-        case GGML_TYPE_Q5_K:   return "Q5_K";
-        case GGML_TYPE_Q6_K:   return "Q6_K";
-        case GGML_TYPE_Q8_K:   return "Q8_K";
-        case GGML_TYPE_IQ4_XS: return "IQ4_XS";
-        default:               return "UNKNOWN";
+        case GGML_TYPE_F32:     return "F32";
+        case GGML_TYPE_F16:     return "F16";
+        case GGML_TYPE_BF16:    return "BF16";
+        case GGML_TYPE_Q8_0:    return "Q8_0";
+        case GGML_TYPE_Q8_1:    return "Q8_1";
+        case GGML_TYPE_IQ4_NL:  return "IQ4_NL";
+        case GGML_TYPE_Q4_K:    return "Q4_K";
+        case GGML_TYPE_Q5_K:    return "Q5_K";
+        case GGML_TYPE_Q6_K:    return "Q6_K";
+        case GGML_TYPE_Q8_K:    return "Q8_K";
+        case GGML_TYPE_IQ4_XS:  return "IQ4_XS";
+        case GGML_TYPE_IQ2_XXS: return "IQ2_XXS";
+        case GGML_TYPE_IQ2_XS:  return "IQ2_XS";
+        case GGML_TYPE_IQ2_S:   return "IQ2_S";
+        case GGML_TYPE_IQ3_XXS: return "IQ3_XXS";
+        case GGML_TYPE_IQ3_S:   return "IQ3_S";
+        default:                return "UNKNOWN";
     }
 }
 
@@ -324,6 +376,129 @@ inline void dequant_row_host(GGMLType type, const void* src, float* dst, int64_t
                     y[l + 96] = d * sc[is + 6] * q4;
                 }
                 y += 128; ql += 64; qh += 32; sc += 8;
+            }
+        }
+    } else if (type == GGML_TYPE_IQ2_XXS) {
+        const block_iq2_xxs* x = (const block_iq2_xxs*)src;
+        int64_t nb = k / QK_K;
+        uint32_t aux32[2];
+        const uint8_t* aux8 = (const uint8_t*)aux32;
+        for (int64_t i = 0; i < nb; ++i) {
+            float d = fp16_to_fp32_host(x[i].d);
+            float* y = dst + i * QK_K;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                std::memcpy(aux32, x[i].qs + 4 * ib32, 2 * sizeof(uint32_t));
+                float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t* grid = (const uint8_t*)(H_IQ2XXS_GRID + aux8[l]);
+                    uint8_t signs = H_KSIGNS_IQ2XS[(aux32[1] >> (7 * l)) & 127];
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = db * (float)grid[j] * ((signs & H_KMASK_IQ2XS[j]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+            }
+        }
+    } else if (type == GGML_TYPE_IQ2_XS) {
+        const block_iq2_xs* x = (const block_iq2_xs*)src;
+        int64_t nb = k / QK_K;
+        for (int64_t i = 0; i < nb; ++i) {
+            float d = fp16_to_fp32_host(x[i].d);
+            float* y = dst + i * QK_K;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                float db[2] = {
+                    d * (0.5f + (float)(x[i].scales[ib32] & 0xF)) * 0.25f,
+                    d * (0.5f + (float)(x[i].scales[ib32] >>  4)) * 0.25f,
+                };
+                for (int l = 0; l < 4; ++l) {
+                    uint16_t q = x[i].qs[4 * ib32 + l];
+                    const uint8_t* grid = (const uint8_t*)(H_IQ2XS_GRID + (q & 511));
+                    uint8_t signs = H_KSIGNS_IQ2XS[q >> 9];
+                    float dl = db[l >> 1];
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = dl * (float)grid[j] * ((signs & H_KMASK_IQ2XS[j]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+            }
+        }
+    } else if (type == GGML_TYPE_IQ2_S) {
+        const block_iq2_s* x = (const block_iq2_s*)src;
+        int64_t nb = k / QK_K;
+        for (int64_t i = 0; i < nb; ++i) {
+            float d = fp16_to_fp32_host(x[i].d);
+            const uint8_t* qs = x[i].qs;
+            const uint8_t* qh = x[i].qh;
+            const uint8_t* signs = qs + QK_K / 8;
+            float* y = dst + i * QK_K;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                float db[2] = {
+                    d * (0.5f + (float)(x[i].scales[ib32] & 0xF)) * 0.25f,
+                    d * (0.5f + (float)(x[i].scales[ib32] >>  4)) * 0.25f,
+                };
+                for (int l = 0; l < 4; ++l) {
+                    float dl = db[l >> 1];
+                    uint32_t gidx = (uint32_t)qs[l] | (((uint32_t)qh[ib32] << (8 - 2 * l)) & 0x300u);
+                    const uint8_t* grid = (const uint8_t*)(H_IQ2S_GRID + gidx);
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = dl * (float)grid[j] * ((signs[l] & H_KMASK_IQ2XS[j]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+                qs += 4;
+                signs += 4;
+            }
+        }
+    } else if (type == GGML_TYPE_IQ3_XXS) {
+        const block_iq3_xxs* x = (const block_iq3_xxs*)src;
+        int64_t nb = k / QK_K;
+        for (int64_t i = 0; i < nb; ++i) {
+            float d = fp16_to_fp32_host(x[i].d);
+            const uint8_t* qs = x[i].qs;
+            const uint8_t* scales_and_signs = qs + QK_K / 4;
+            float* y = dst + i * QK_K;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                uint32_t aux32;
+                std::memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(uint32_t));
+                float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+                for (int l = 0; l < 4; ++l) {
+                    uint8_t signs = H_KSIGNS_IQ2XS[(aux32 >> (7 * l)) & 127];
+                    const uint8_t* grid1 = (const uint8_t*)(H_IQ3XXS_GRID + qs[2 * l + 0]);
+                    const uint8_t* grid2 = (const uint8_t*)(H_IQ3XXS_GRID + qs[2 * l + 1]);
+                    for (int j = 0; j < 4; ++j) {
+                        y[j + 0] = db * (float)grid1[j] * ((signs & H_KMASK_IQ2XS[j + 0]) ? -1.0f : 1.0f);
+                        y[j + 4] = db * (float)grid2[j] * ((signs & H_KMASK_IQ2XS[j + 4]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+                qs += 8;
+            }
+        }
+    } else if (type == GGML_TYPE_IQ3_S) {
+        const block_iq3_s* x = (const block_iq3_s*)src;
+        int64_t nb = k / QK_K;
+        for (int64_t i = 0; i < nb; ++i) {
+            float d = fp16_to_fp32_host(x[i].d);
+            const uint8_t* qs = x[i].qs;
+            const uint8_t* qh = x[i].qh;
+            const uint8_t* signs = x[i].signs;
+            float* y = dst + i * QK_K;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                uint8_t sc4 = (ib32 & 1) ? (x[i].scales[ib32 >> 1] >> 4) : (x[i].scales[ib32 >> 1] & 0xF);
+                float db = d * (float)(1 + 2 * sc4);
+                for (int l = 0; l < 4; ++l) {
+                    uint32_t g1 = (uint32_t)qs[2 * l + 0] | (((uint32_t)qh[ib32] << (8 - 2 * l)) & 256u);
+                    uint32_t g2 = (uint32_t)qs[2 * l + 1] | (((uint32_t)qh[ib32] << (7 - 2 * l)) & 256u);
+                    const uint8_t* grid1 = (const uint8_t*)(H_IQ3S_GRID + g1);
+                    const uint8_t* grid2 = (const uint8_t*)(H_IQ3S_GRID + g2);
+                    for (int j = 0; j < 4; ++j) {
+                        y[j + 0] = db * (float)grid1[j] * ((signs[l] & H_KMASK_IQ2XS[j + 0]) ? -1.0f : 1.0f);
+                        y[j + 4] = db * (float)grid2[j] * ((signs[l] & H_KMASK_IQ2XS[j + 4]) ? -1.0f : 1.0f);
+                    }
+                    y += 8;
+                }
+                qs += 8;
+                signs += 4;
             }
         }
     }

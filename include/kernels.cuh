@@ -207,7 +207,8 @@ void attn_q_split_norm_rope(
     float*       q_out,       // [M, 16, 256]
     float*       gate_out,    // [M, 4096]
     int M, int pos_start, int n_heads, int head_dim, int rope_dims,
-    float freq_base, float eps, cudaStream_t stream);
+    float freq_base, float eps, cudaStream_t stream,
+    const int32_t* d_pos_start = nullptr);
 
 // RMSNorm + partial NeoX RoPE on K [M, 2, 256], and store K, V quantized as INT8 + per-head FP16 scale
 // into KV cache at pos_start..pos_start+M-1 (cuts KV VRAM & bandwidth in half for 16K-32K+ context!)
@@ -220,7 +221,8 @@ void attn_kv_norm_rope_store_i8(
     int8_t*      v_cache_i8,  // [max_ctx, 2, 256]
     half*        v_scale,     // [max_ctx, 2]
     int M, int pos_start, int n_kv_heads, int head_dim, int rope_dims,
-    float freq_base, float eps, cudaStream_t stream);
+    float freq_base, float eps, cudaStream_t stream,
+    const int32_t* d_pos_start = nullptr);
 
 // 8-Warp Shared-KV INT8 + Turing __dp4a GQA (8:1) FlashDecoding + fused sigmoid output gate!
 // All 8 Q heads sharing 1 KV head read each INT8 K/V vector ONCE into shared memory (8x KV reuse!).
@@ -236,7 +238,8 @@ void attn_gqa_gated_i8(
     int            kpool,
     float*         out,        // [M, 4096]
     int M, int pos_start, int n_heads, int n_kv_heads, int head_dim,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_start = nullptr);
 
 // QSA Indexer: store raw k, pool newly completed blocks of kpool=4, score pooled blocks & select top-K
 void qsa_indexer_update_and_select(
@@ -248,7 +251,8 @@ void qsa_indexer_update_and_select(
     half*        k_pool_cache,// [max_ctx/4, 128]
     int32_t*     sel_blocks,  // [M, n_top_blocks]
     int M, int pos_start, int n_idx_heads, int idx_dim, int kpool, int top_k_blocks,
-    int rope_dims, float freq_base, float eps, cudaStream_t stream);
+    int rope_dims, float freq_base, float eps, cudaStream_t stream,
+    const int32_t* d_pos_start = nullptr);
 
 // -------------------------------------------------------------------------
 // 7. MoE & Shared Expert Ops

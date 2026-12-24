@@ -344,6 +344,7 @@ private:
     float*      d_h_nextn_     = nullptr; // [MAX_BATCH, 8192]
     float*      d_mtp_eh_      = nullptr; // [MAX_BATCH * 4, 4096]
     float*      d_mtp_res_hc_  = nullptr; // [MAX_BATCH, 8192]
+    int32_t*    d_pos_dev_     = nullptr; // [1] device pos_start for static CUDA Graph capture!
 
     // Pinned host staging for tiny CPU<->GPU metadata (embeddings, PLE, router top-K)
     float*      h_embd_pin_    = nullptr;
@@ -356,6 +357,12 @@ private:
     float*           h_cur_pin_     = nullptr; // [MAX_BATCH, 2048] D2H activation for Hybrid AVX2!
     float*           h_cpu_out_pin_ = nullptr; // [MAX_BATCH, 2048] H2D result for Hybrid AVX2!
     block_q8_1*      h_x_q8_cpu_    = nullptr; // [MAX_BATCH, 2048/32] CPU Q8_1 scratch!
+    int32_t*         h_pos_pin_     = nullptr; // [1] pinned host pos_start!
+
+    // v11: Per-layer static CUDA Graph caches (collapses ~1,040 launches/step -> ~80 graph launches!)
+    std::vector<std::unordered_map<uint32_t, cudaGraphExec_t>> attn_router_graphs_;
+    std::vector<std::unordered_map<uint32_t, cudaGraphExec_t>> shexp_graphs_;
+    std::unordered_map<uint32_t, cudaGraphExec_t>              lm_head_graphs_;
 
     ExpertCache::ResolvedBatch resolved_batch_;
     MoEMode      cur_moe_mode_   = MoEMode::HYBRID_AVX2;
@@ -373,8 +380,10 @@ private:
                     float* d_cur_out, float* d_inject_out, int M,
                     const float* d_prev_block_out = nullptr,
                     const float* d_prev_inject    = nullptr);
-    void run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int M);
-    void run_layer_full_attn(int il, const float* d_cur, float* d_out, int M, int pos_start);
+    void run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int M,
+                           bool router_already_queued = false);
+    void run_layer_full_attn(int il, const float* d_cur, float* d_out, int M, int pos_start,
+                             const int32_t* d_pos_start = nullptr);
     void run_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace);
     void snapshot_recurrent_states();
     void restore_and_replay_recurrent_states(int n_accept);
