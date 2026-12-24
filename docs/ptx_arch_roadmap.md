@@ -62,6 +62,21 @@ Consumer Blackwell (`sm_120`, RTX 50-series) adds GDDR7 (`672–1,792 GB/s`), PC
    * `UD-IQ2_XS` (2-bit): **213.90–215.63 tok/s** warm (`96/96` exact), **98.11 tok/s** completely cold (5.93 GiB disk+PCIe), **184.27 tok/s** unseen 4-domain aggregate (`CASD` winner, peaking at **235.20 tok/s** GWAS, `384/384` exact).
    * `UD-IQ4_XS` (4-bit, 50.8% VRAM): **183.21–187.15 tok/s** warm `CASD` (`96/96` exact), **67.31 tok/s** cold, **121.93 tok/s** unseen 4-domain aggregate (streaming 49 GiB over PCIe 5.0 x16, peaking at **143.60 tok/s** OCP, `384/384` exact).
 
+### Completed `v16` Zero-Sync, Occupancy & Vectorization Upgrades (Verified on RTX 5070 12 GB & RTX 5090 32 GB)
+1. **Full-Trunk 1-Graph Zero-Sync Fast Path + GPU-First Overlapping MoE Hits:**
+   * Live 40 KB GPU mirror of `gpu_slot_of_` updated stream-ordered via `apply_slot_table_updates_gpu`, paired with a zero-stack (`0 B` stack, `512 B` SMEM, 32 regs) warp `moe_build_vram_groups_gpu_kernel`.
+   * When warm (`0` misses on prior step), executes all 40 layers + LM head in 1 `cudaGraphLaunch` with 0 per-layer CPU-GPU syncs; aborts cleanly and restores recurrent snapshots on any miss (100% lossless).
+   * In streaming mode, launches `shexp + VRAM-hit MoE` inside a per-layer CUDA Graph before CPU syncs on router output, overlapping `plan_batch` and PCIe DMA behind GPU compute (lifting even WSL2 RTX 2070 `UD-IQ2_XS` warm decode from `73.51 -> 81.83 tok/s`).
+2. **Eliminated 4 Hidden Pure-GPU Bottlenecks Exposed on 672–1,792 GB/s GDDR7:**
+   * **Vectorized Split-K FP matmul (`float4`/`uint4`):** `shexp_sc` (`F32 1x2048` x40) dropped from `1.30 ms` to `<0.10 ms`, `router` (`F32 256x2048` x40) from `1.19 ms` to `~0.16 ms`, `qsa_idx_k` (`BF16 128x2048` x10) from `0.28 ms` to `~0.03 ms`.
+   * **32-lane warp-parallel `moe_router_topk_kernel`:** Replaced serial lane-0 `8x256` scan with register-resident warp butterfly top-K (`0.56 -> ~0.10 ms`, exact lowest-ID tie-breaking).
+   * **2-stage 64-CTA `float4` `argmax_f32`:** `133 -> ~7 us` over `V = 248,320`.
+   * **`Q6_K`/`Q4_K`/`Q5_K` SM occupancy tuning:** Switched `Q6_K` `N < 16384` across all `M = 1..8` from 32-row IMMA to 8-row `coop4` (`qsa_kv`: `3.43–3.62x`, `gdn_out`/`qsa_o`: `1.84–1.88x`, `qsa_q`: `1.34x`) while keeping bit-exact parity (`96/96` & `384/384`), and gated `Q4_K`/`Q5_K` IMMA at `N >= 1024` for DFlash2 small-`N` layers.
+3. **Measured `v16` Results (120/120 unit tests PASS, `96/96` warm & `384/384` unseen exact):**
+   * **RTX 5070 12 GB (same host as `v15`):** `UD-IQ2_XS` warm `M=1` `98.30 -> 137.05 tok/s` (+39%), warm speculative `213.90 -> 323.92 tok/s` (+51%, prefill `665.7 tok/s`), unseen 4-domain `184.27 -> 225.34 tok/s` (`292.48` GWAS); `UD-IQ4_XS` warm `M=1` `115.20 tok/s`, warm speculative `183.21 -> 226.12 tok/s`, unseen 4-domain `121.93 -> 141.56 tok/s` (`195.76` OCP).
+   * **RTX 5090 32 GB (100% VRAM residency, 10,240/10,240 experts, GDDR7 1,792 GB/s):** `UD-IQ2_XS` warm `M=1` **210.72 tok/s**, warm speculative **528.89 tok/s** (`1,122.0 tok/s` prefill), unseen 4-domain **342.41 tok/s** (`459.58` GWAS); `UD-IQ4_XS` warm `M=1` **197.07 tok/s**, warm speculative **419.92 tok/s** (`1,032.8 tok/s` prefill), unseen 4-domain **293.84 tok/s** (`355.59` OCP).
+
 ### Future Blackwell Ideas
-* **Zero-sync speculative GPU routing for 100%-hit layers:** Eliminating the 40 per-layer `cudaEventSynchronize` CPU round-trips when all active top-8 experts are VRAM-resident would remove the remaining ~1.5–2.0 ms host launch overhead exposed on fast 672 GB/s+ GPUs.
+* **170-SM Split-K for RTX 5090 `M=1` MoE & medium-`N` dense layers:** On 170 SMs, `M=1` `MoE GateUp` launches 128 CTAs (`< 170` SMs); Split-K or finer output tiling would push `M=1` beyond 250 tok/s on RTX 5090.
+* **Kernel fusion across serial graph nodes:** Fusing tiny elementwise/norm kernels (`hc_split_scale_silu_q8`, `hc_pre_gated_q8`, `silu_mul_q8`) would reduce ~1,000 serial graph nodes per step on high-bandwidth GPUs.
 * **TMA Bulk Async Copy (`cp.async.bulk.shared::cluster.global` + `mbarrier`)** and **Native `NVFP4`/`MXFP4` Tensor Cores** (`mma.sync...kind::mxf4nvf4.block_scale`, requiring FP4-quantized weights).
