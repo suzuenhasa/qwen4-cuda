@@ -294,6 +294,7 @@ private:
     half*   d_idx_k_raw_    = nullptr; // [n_full, max_ctx, 128]
     half*   d_idx_k_pool_   = nullptr; // [n_full, max_ctx/4, 128]
     int32_t* d_sel_blocks_  = nullptr; // [MAX_BATCH, 512]
+    float*   d_idx_scores_  = nullptr; // [MAX_BATCH, max_ctx/4 + 2] parallel QSA top-K workspace!
 
     // Token history + 16 MB hot Engram row cache (eliminates repeated /mnt/c 9P reads!)
     std::vector<int32_t> tok_history_;

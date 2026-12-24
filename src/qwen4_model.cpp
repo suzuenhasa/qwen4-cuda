@@ -466,6 +466,7 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     alloc_gpu(d_idx_k_raw_,  (size_t)n_full_layers_ * max_ctx_ * cfg_.indexer_dim);
     alloc_gpu(d_idx_k_pool_, (size_t)n_full_layers_ * (max_ctx_ / cfg_.indexer_kpool + 1) * cfg_.indexer_dim);
     alloc_gpu(d_sel_blocks_, (size_t)MAX_BATCH * (cfg_.indexer_budget / cfg_.indexer_kpool));
+    alloc_gpu(d_idx_scores_, (size_t)MAX_BATCH * (max_ctx_ / cfg_.indexer_kpool + 2));
 
     alloc_gpu(d_embd_,         (size_t)MAX_BATCH * cfg_.hidden_size);
     alloc_gpu(d_ple_embd_,     (size_t)MAX_BATCH * cfg_.hidden_size);
@@ -782,13 +783,15 @@ void Qwen4Model::run_layer_full_attn(int il, const float* d_cur, float* d_out, i
             q4k::linear_forward(L.index_q_proj, d_cur, d_x_q8_, d_idx_q_, M, compute_stream_);
             sel_ptr = d_sel_blocks_;
         }
+        int scores_stride = max_ctx_ / cfg_.indexer_kpool + 2;
         q4k::qsa_indexer_update_and_select(
             d_idx_q_, d_idx_k_,
             (const float*)L.index_q_norm.ptr, (const float*)L.index_k_norm.ptr,
             k_raw_c, k_pool_c, sel_ptr,
             M, pos_start, cfg_.indexer_heads, cfg_.indexer_dim,
             cfg_.indexer_kpool, top_k_blocks,
-            cfg_.rope_dims, cfg_.rope_theta, cfg_.rms_eps, compute_stream_, d_pos_start);
+            cfg_.rope_dims, cfg_.rope_theta, cfg_.rms_eps, compute_stream_, d_pos_start,
+            d_idx_scores_, scores_stride);
     }
 
     // Q [M, 8192] (interleaved q|gate), K [M, 512], V [M, 512]

@@ -252,7 +252,9 @@ void qsa_indexer_update_and_select(
     int32_t*     sel_blocks,  // [M, n_top_blocks]
     int M, int pos_start, int n_idx_heads, int idx_dim, int kpool, int top_k_blocks,
     int rope_dims, float freq_base, float eps, cudaStream_t stream,
-    const int32_t* d_pos_start = nullptr);
+    const int32_t* d_pos_start = nullptr,
+    float*       d_scores_tmp = nullptr,
+    int          scores_stride = 0);
 
 // -------------------------------------------------------------------------
 // 7. MoE & Shared Expert Ops
