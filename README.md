@@ -4,7 +4,7 @@ A standalone C++17 and CUDA inference engine for running **Qwen 4 (`Qwen4-35B-A3
 
 `Qwen4-35B-A3B` consists of a 35.9B-parameter Mixture-of-Experts transformer (40 layers, 256 routed experts per layer with top-8 active, 30 Gated DeltaNet layers, 10 Sparse Attention layers, Hyper-Connections, and an optional Layer-40 MTP head) paired with a separate 20.5B-parameter Engram n-gram lookup table, for 56.4B parameters total. Because the full model is 24–32 GB quantized, `qwen4-cuda` keeps the dense backbone and hot experts in VRAM, reads the 20.5B Engram table directly via `mmap` using 0 MB of VRAM, and streams or CPU-offloads cold experts on demand.
 
-![qwen4-cuda RTX 2070 Benchmark](qwen4_cuda_rtx2070.png)
+![qwen4-cuda v16 Benchmarks](qwen4_cuda_benchmarks.png)
 
 ---
 
