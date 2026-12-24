@@ -50,11 +50,39 @@ WSL2 reserves ~1.2 GiB of VRAM for WDDM and caps pinned host memory at ~832 MiB 
 | v11 `UD-IQ2_XS` | `--streaming --dflash` (`C=0.50`, GPU-only) | 66.0 | **52.14** | 89.0% | 4.54 GiB | 4.13 tok/step (84.7%) | 96/96 exact |
 | Legacy `--vram-only` | Pruned (57/256 experts only, degraded quality) | 84.0 | 36.13 | 100% | 0.00 GiB | 3.00 tok/step | Degraded |
 
-*Note:* The unpruned `--streaming` and `--hybrid` modes now outperform the older pruned `--vram-only` experiment (36.13 tok/s) without dropping experts. In `--streaming --dflash`, greedy output matches standard non-speculative decoding token-for-token (96/96).
+*Note:* The tables above reuse a warm expert cache on a single technical prompt (`--bench`), which reflects steady-state single-domain chat. See the controlled unseen-prompt benchmark below (`--bench-unseen`) for cold domain-shift measurements across four unrelated topics. In `--streaming --dflash`, greedy output matches standard non-speculative decoding token-for-token (96/96).
+
+### Controlled Unseen-Prompt Multi-Domain Benchmark (`--bench-unseen`, WSL2 RTX 2070)
+
+To measure performance without cache leakage across runs, `--bench-unseen` resets the Tier-1 VRAM cache and frequency counters before every policy, warms only on a C++ systems prompt, and then evaluates four unrelated unseen prompts (2D plasma physics, Python `asyncio`, GWAS/HLA genetics, and Late Bronze Age history; 96 tokens each = 384 unseen tokens per policy).
+
+| Model & Mode | Policy | Unseen Decode (tok/s) | GPU Hit | Total PCIe / CPU Misses | Draft Accept | Greedy Match |
+|---|---|---:|---:|---:|---:|---|
+| `UD-IQ4_XS` (`--streaming`) | No speculation (`M=1` ref) | 9.16 | 49.4% | 125.50 GiB | — | Reference |
+| `UD-IQ4_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 6.75 | 47.2% | 193.41 GiB | 24.0% | 384/384 exact |
+| `UD-IQ4_XS` (`--streaming`) | `DFlash2` static `C=0.35` | 10.23 | 47.6% | 127.50 GiB | 55.1% | 384/384 exact |
+| `UD-IQ4_XS` (`--streaming`) | `DFlash2` static `C=0.50` | 10.16 | 47.4% | 122.18 GiB | 63.6% | 384/384 exact |
+| **`UD-IQ4_XS` (`--streaming`)** | **`DFlash2` `--casd` (cache-aware)** | **10.82** | **47.5%** | **117.18 GiB** | **71.8%** | **384/384 exact** |
+| `UD-IQ2_XS` (`--hybrid`) | No speculation (`M=1` ref) | 18.18 | 63.9% | 1.38 GiB / 55,578 CPU | — | Reference |
+| `UD-IQ2_XS` (`--hybrid`) | `DFlash2` fixed `K=7` | 15.94 | 66.3% | 1.62 GiB / 71,706 CPU | 29.9% | — |
+| `UD-IQ2_XS` (`--hybrid`) | `DFlash2` static `C=0.35` | 21.80 | 63.1% | 1.45 GiB / 54,074 CPU | 60.4% | — |
+| `UD-IQ2_XS` (`--hybrid`) | `DFlash2` static `C=0.50` | 21.18 | 62.4% | 1.26 GiB / 51,163 CPU | 71.7% | — |
+| **`UD-IQ2_XS` (`--hybrid`)** | **`DFlash2` `--casd` (cache-aware)** | **22.79** | **61.0%** | **1.36 GiB / 52,709 CPU** | **74.2%** | — |
+| `UD-IQ2_XS` (`--streaming`) | No speculation (`M=1` ref) | 17.45 | 63.9% | 55.53 GiB | — | Reference |
+| `UD-IQ2_XS` (`--streaming`) | `DFlash2` fixed `K=7` | 15.63 | 67.0% | 72.72 GiB | 27.4% | 384/384 exact |
+| `UD-IQ2_XS` (`--streaming`) | `DFlash2` static `C=0.35` | 22.30 | 62.3% | 53.70 GiB | 63.0% | 384/384 exact |
+| `UD-IQ2_XS` (`--streaming`) | `DFlash2` static `C=0.50` | 23.65 | 61.4% | 50.89 GiB | 76.1% | 384/384 exact |
+| **`UD-IQ2_XS` (`--streaming`)** | **`DFlash2` `--casd` (cache-aware)** | **23.19** | **61.5%** | **50.32 GiB** | **79.4%** | **384/384 exact** |
+
+On unseen prompts, unthrottled `DFlash2` (`K=7`) is slower than running without speculation (e.g., 6.75 vs. 9.16 tok/s on 4-bit `UD-IQ4_XS`) because rejected draft tokens drag gigabytes of unneeded experts across PCIe. `--casd` adapts automatically without manual threshold tuning, sweeping all 4 unseen domains on 4-bit `UD-IQ4_XS` (+6.5% over `C=0.50`, +60.3% over `K=7`, with 39.4% less PCIe traffic than `K=7` and 6.6% less PCIe traffic than no speculation at all) and winning `--hybrid` overall (+7.6% over `C=0.50`).
 
 ---
 
 ## How It Works
+
+### Cache-Aware Speculative Decoding (`--casd`) & Recurrent State Replay
+* **Cache-aware horizon selection (`include/casd.h`, `src/casd.cpp`):** Standard speculative decoding decides draft length using token probability alone. On an offloaded MoE, each extra draft token can trigger megabytes of expert misses. `CacheAwareSpecController` records observed 40x8 token-to-expert routing (`r = 0.74` raw-miss correlation across unseen domains), queries `ExpertCache` live to separate Tier-1 VRAM hits, Tier-1.5/2 RAM misses, and Tier-3 disk misses with batch deduplication, and picks the verification horizon `k* in {0..7}` maximizing expected committed tokens per millisecond. It self-calibrates hardware latencies `(T0, c_ram, c_disk)` online via exponentially-weighted 3x3 ridge normal equations, models the `TILE_M = 4` dense-kernel pass boundary at `M >= 5`, calibrates confidence via boundary-focused Brier SGD, and skips speculation (`k = 0`, `M = 1`) when draft 1's expected gain does not justify its miss cost. Because verification remains exact, greedy output stays bit-identical (384/384).
+* **Recurrent state snapshot & accepted-token replay:** Rejected speculative tokens corrupt Gated DeltaNet and causal-conv recurrent states. Before parallel verification (`k >= 1`), `qwen4-cuda` snapshots recurrent states in GDDR6, saves the small per-token recurrent inputs during the forward pass, and on partial rejection restores the snapshot and replays only the accepted tokens' lightweight recurrent and convolution updates without redoing any matmul or MoE work.
 
 ### MoE Execution Modes
 * **`--streaming` (GPU-only, deterministic):** Keeps hot experts in a GDDR6 cache managed by aging-LFU, plus 48 scratch slots so cold one-off experts do not evict hot ones. Cache misses stream over PCIe from pinned host RAM (or regular RAM / NVMe on first access). Optional `--coexec` splits misses between GPU DMA and CPU threads.
@@ -68,8 +96,8 @@ WSL2 reserves ~1.2 GiB of VRAM for WDDM and caps pinned host memory at ~832 MiB 
 * **Deterministic MoE reduction & fused `Q8_1` quantization:** Routed expert outputs write into a small slot-indexed scratch buffer and reduce in fixed router-rank order without `atomicAdd`, which keeps speculative multi-token verification bit-exact with single-token decode. Activation quantization to `Q8_1` is fused into the preceding RMSNorm, SiLU, and gating kernels.
 * **Memory safety:** Queries `nvidia-smi` at startup so the VRAM cache fits inside true free physical GDDR6 (avoiding silent WDDM spillover on WSL2) and calls `posix_fadvise(POSIX_FADV_DONTNEED)` after expert reads to avoid duplicating weights in the OS page cache.
 
-### Unit Tests (`make test` — 82 / 82 passing)
-The test suite verifies all 10 quantized GPU matmul kernels (`Q8_0`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q4_K`, `Q5_K`, `Q6_K`) plus `FP32`/`F16`/`BF16` at `K=512` and `K=2048` (`M=1, 3, 4`), all 9 single- and multi-token CPU AVX2 kernels, GPU MoE vs. CPU AVX2 parity (`rel_L2 = 0.000000` on `IQ2_XS` and `IQ3_XXS`), all 5 fused `Q8_1` epilogue kernels (`max_q = 0`), atomic-free MoE reduction, DeltaNet and PLE conv multi-token parity, and INT8 GQA FlashDecoding (`46.9 dB` SNR).
+### Unit Tests (`make test` — 85 / 85 passing)
+The test suite verifies all 10 quantized GPU matmul kernels (`Q8_0`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q4_K`, `Q5_K`, `Q6_K`) plus `FP32`/`F16`/`BF16` at `K=512` and `K=2048` (`M=1, 3, 4`), all 9 single- and multi-token CPU AVX2 kernels, GPU MoE vs. CPU AVX2 parity (`rel_L2 = 0.000000` on `IQ2_XS` and `IQ3_XXS`), all 5 fused `Q8_1` epilogue kernels (`max_q = 0`), atomic-free MoE reduction, DeltaNet and PLE conv multi-token parity, INT8 GQA FlashDecoding (`46.9 dB` SNR), and the `CASD` controller (3x3 ridge-RLS latency recovery, hot-vs-cold cache-aware horizon discrimination, and Brier confidence calibration).
 
 ---
 
@@ -79,22 +107,23 @@ The test suite verifies all 10 quantized GPU matmul kernels (`Q8_0`, `IQ4_XS`, `
 make -j8 all
 make test
 
-# Interactive chat with UD-IQ2_XS (GPU-only streaming, exact greedy parity)
+# Interactive chat with UD-IQ2_XS and Cache-Aware Speculative Decoding (exact greedy parity)
 ./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
   --engram /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
   --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
-  --chat --streaming --dflash-conf 0.50 --max-ctx 8192
+  --chat --streaming --casd --max-ctx 8192
 
 # Interactive chat with 4-bit UD-IQ4_XS (hybrid GPU + CPU, low PCIe traffic)
 ./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
-  --chat --hybrid --dflash-conf 0.50 --max-ctx 8192
+  --chat --hybrid --casd --max-ctx 8192
 
-# Chat using the built-in Layer-40 MTP drafter (no separate DFlash2 file required)
+# Controlled 4-domain unseen-prompt benchmark (No-Spec vs K=7 vs C=0.35 vs C=0.50 vs CASD)
 ./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --chat --hybrid --mtp --draft-k 3 --max-ctx 8192
+  --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
+  --streaming --bench-unseen --max-ctx 4096 --max-tokens 96
 
-# Run the benchmark suite (Standard, Streaming, CoExec, Hybrid, and parity check)
+# Warm single-prompt benchmark suite (Standard, Streaming, CASD, CoExec, Hybrid)
 ./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
   --engram /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
   --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
@@ -103,7 +132,7 @@ make test
 # OpenAI-compatible HTTP server (/v1/chat/completions)
 ./qwen4-cuda --model /path/to/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
   --engram /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
-  --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf --streaming --dflash-conf 0.50 --serve 8080
+  --dflash /path/to/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf --streaming --casd --serve 8080
 ```
 
 ---

@@ -707,7 +707,8 @@ void DFlash2Drafter::propose(int32_t anchor_token,
                              const GGUFTensorInfo& target_tok_embd_ti,
                              float* d_shared_logits,
                              std::vector<int32_t>& out_draft_tokens,
-                             cudaStream_t stream) {
+                             cudaStream_t stream,
+                             std::vector<float>* out_confs) {
     int B = cfg_.block_size; // 8 (row 0 = anchor, rows 1..7 = MASK)
     n_draft = std::max(1, std::min(n_draft, B - 1));
     int D = cfg_.hidden_size;
@@ -853,6 +854,10 @@ void DFlash2Drafter::propose(int32_t anchor_token,
 
     out_draft_tokens.clear();
     out_draft_tokens.reserve(n_draft);
+    if (out_confs) {
+        out_confs->clear();
+        out_confs->reserve(n_draft);
+    }
     int32_t prev_tok = anchor_token;
     float cum_conf = 1.0f;
 
@@ -895,6 +900,7 @@ void DFlash2Drafter::propose(int32_t anchor_token,
             break;
         }
         out_draft_tokens.push_back(best_tok);
+        if (out_confs) out_confs->push_back(conf);
         prev_tok = best_tok;
     }
 }

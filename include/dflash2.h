@@ -70,7 +70,8 @@ public:
     void inject(const float* d_target_feats, int pos_start, int n_tokens, cudaStream_t stream);
 
     // Run 1 parallel block pass (anchor + 7 MASK tokens) + target LM head + Top-16 + Candidate Selector walk!
-    // Writes n_draft (1..block_size-1) greedy drafted token IDs into out_draft_tokens.
+    // Writes n_draft (1..block_size-1) greedy drafted token IDs into out_draft_tokens,
+    // and optionally writes each drafted token's top-16 softmax confidence into out_confs.
     void propose(int32_t anchor_token,
                  int pos,
                  int n_draft,
@@ -80,7 +81,8 @@ public:
                  const GGUFTensorInfo& target_tok_embd_ti,
                  float* d_shared_logits, // reuse target's [MAX_BATCH, vocab] buffer!
                  std::vector<int32_t>& out_draft_tokens,
-                 cudaStream_t stream);
+                 cudaStream_t stream,
+                 std::vector<float>* out_confs = nullptr);
 
     const DFlash2Config& config() const { return cfg_; }
     size_t vram_bytes() const { return vram_bytes_; }

@@ -263,6 +263,23 @@ bool ExpertCache::init(const GGUFFile& gguf,
     return true;
 }
 
+void ExpertCache::reset_vram_cache() {
+    if (n_hot_slots_ <= 0) return;
+    std::fill(gpu_slot_of_.begin(), gpu_slot_of_.end(), -1);
+    std::fill(freq_.begin(), freq_.end(), 0u);
+    std::fill(gpu_key_of_.begin(), gpu_key_of_.end(), -1);
+    std::fill(gpu_epoch_.begin(), gpu_epoch_.end(), 0ull);
+    for (int i = 0; i < n_hot_slots_; ++i) {
+        gpu_prev_[i] = i - 1;
+        gpu_next_[i] = (i + 1 < n_hot_slots_) ? (i + 1) : -1;
+    }
+    gpu_lru_head_ = 0;
+    gpu_lru_tail_ = n_hot_slots_ - 1;
+    cur_epoch_ = 1;
+    freq_age_counter_ = 0;
+    stats_.reset();
+}
+
 void ExpertCache::load_expert_to_buf(int layer, int exp, uint8_t* dst) {
     int key = layer * n_experts_ + exp;
     // Check Tier-2 RAM LRU pool first (thread-safe!)

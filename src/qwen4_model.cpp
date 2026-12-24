@@ -924,6 +924,39 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
     if (profile_active_) prof_.moe_route_ms += (tp1 - tp0);
 
     // 4. Plan GPU hits vs misses (Aging-LFU + Cold Scratch Bypass + Adaptive Dual-Pipe AVX2 Co-Exec!)
+    if (casd_track_routing_ && !is_mtp_layer && il < CacheAwareSpecController::N_LAYERS &&
+        (int)casd_step_tokens_.size() == M) {
+        uint64_t layer_ram_seen[4]  = {0, 0, 0, 0};
+        uint64_t layer_disk_seen[4] = {0, 0, 0, 0};
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < cfg_.n_experts_used; ++k) {
+                int e = h_topk_ids_[m * cfg_.n_experts_used + k];
+                casd_actual_exps_[m][il * 8 + k] = (uint8_t)e;
+                if (casd_recording_step_ && !ecache.is_in_vram(cache_layer, e)) {
+                    uint64_t bit = 1ULL << (e & 63);
+                    int wi = e >> 6;
+                    if (ecache.is_in_ram_or_pin(cache_layer, e)) {
+                        casd_raw_ram_[m]++;
+                        if (!(layer_ram_seen[wi] & bit)) {
+                            layer_ram_seen[wi] |= bit;
+                            casd_marg_ram_[m]++;
+                        }
+                    } else {
+                        casd_raw_disk_[m]++;
+                        if (!(layer_disk_seen[wi] & bit)) {
+                            layer_disk_seen[wi] |= bit;
+                            casd_marg_disk_[m]++;
+                        }
+                    }
+                }
+            }
+        }
+        if (!casd_recording_step_ && il == CacheAwareSpecController::N_LAYERS - 1) {
+            for (int m = 0; m < M; ++m) {
+                casd_.record_token_experts(casd_step_tokens_[m], casd_actual_exps_[m]);
+            }
+        }
+    }
     if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
         ecache.plan_batch_hybrid(cache_layer, h_topk_ids_, h_topk_w_, M, cfg_.n_experts_used,
                                  cur_lfu_thresh_, resolved_batch_);
@@ -1057,6 +1090,14 @@ void Qwen4Model::run_layer_ffn_moe(int il, const float* d_cur, float* d_out, int
     }
 }
 
+void Qwen4Model::reset_cache_for_bench() {
+    if (compute_stream_) CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+    if (copy_stream_)    CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
+    expert_cache_.reset_vram_cache();
+    if (cfg_.has_mtp) mtp_expert_cache_.reset_vram_cache();
+    casd_.reset_session();
+}
+
 void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
                                int pos_start,
                                bool only_last_logits,
@@ -1068,6 +1109,7 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
         std::fprintf(stderr, "[qwen4] Invalid batch M=%d (max %d)\n", M, MAX_BATCH);
         std::abort();
     }
+    if (casd_track_routing_) casd_step_tokens_ = tokens;
 
     // Ensure any background LFU GPU promotions from the previous step completed before reusing their slots!
     if (cur_moe_mode_ == MoEMode::HYBRID_AVX2) {
@@ -1395,7 +1437,17 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
 
     // 1. PREFILL (chunked by MAX_BATCH = 8 for high weight reuse!)
     bool do_dflash = (opts.use_dflash && dflash_ != nullptr && opts.temperature <= 1e-5f);
+    bool do_casd   = (do_dflash && opts.use_casd);
     bool do_mtp    = (!do_dflash && opts.use_mtp && cfg_.has_mtp && opts.temperature <= 1e-5f && opts.mtp_draft_k >= 1);
+    casd_track_routing_  = do_casd;
+    casd_recording_step_ = false;
+    if (do_casd) {
+        double slot_mb = (double)expert_cache_.slot_bytes() / (1024.0 * 1024.0);
+        int tot_exp = std::max(1, expert_cache_.n_layers() * expert_cache_.n_experts());
+        double pin_ratio = (double)expert_cache_.pin_slots() / (double)tot_exp;
+        casd_.configure(opts.moe_mode == MoEMode::HYBRID_AVX2, slot_mb, pin_ratio);
+        casd_.reset_counters();
+    }
     double t_pf0 = now_ms();
     int pos = 0;
     int n_prompt = (int)prompt_tokens.size();
@@ -1473,24 +1525,44 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             if (!emit_tok(next_tok)) break;
         } else if (do_dflash) {
             // --- DFLASH2 PARALLEL BLOCK-DIFFUSION SPECULATIVE DECODING (100% LOSSLESS) ---
+            double t_step0 = do_casd ? now_ms() : 0.0;
             double td0 = profile_active_ ? now_ms() : 0.0;
             std::vector<int32_t> drafted;
-            dflash_->propose(next_tok, pos, draft_k, opts.dflash_min_conf,
+            std::vector<float>   draft_confs;
+            dflash_->propose(next_tok, pos, draft_k,
+                             do_casd ? 0.0f : opts.dflash_min_conf,
                              output_w_, h_tok_embd_, *ti_tok_embd_,
-                             d_logits_, drafted, compute_stream_);
+                             d_logits_, drafted, compute_stream_,
+                             do_casd ? &draft_confs : nullptr);
             if (profile_active_) prof_.dflash_ms += (now_ms() - td0);
 
             int cur_k = (int)drafted.size();
+            if (do_casd) {
+                cur_k = casd_.select_horizon(next_tok, drafted, draft_confs, expert_cache_);
+                drafted.resize(cur_k);
+                casd_recording_step_ = true;
+                std::memset(casd_raw_ram_,   0, sizeof(casd_raw_ram_));
+                std::memset(casd_marg_ram_,  0, sizeof(casd_marg_ram_));
+                std::memset(casd_raw_disk_,  0, sizeof(casd_raw_disk_));
+                std::memset(casd_marg_disk_, 0, sizeof(casd_marg_disk_));
+            }
+
             std::vector<int32_t> verify_toks;
             verify_toks.reserve(cur_k + 1);
             verify_toks.push_back(next_tok);
             for (int32_t dt : drafted) verify_toks.push_back(dt);
 
-            snapshot_recurrent_states();
+            if (cur_k > 0) {
+                snapshot_recurrent_states();
+            }
 
             // Verify ALL (cur_k + 1) tokens in ONE parallel trunk pass!
-            forward_trunk(verify_toks, pos, /*only_last_logits=*/false, /*save_replay_trace=*/true,
+            // When CASD selects cur_k == 0, skip snapshot/replay & multi-row LMHead!
+            forward_trunk(verify_toks, pos,
+                          /*only_last_logits=*/(cur_k == 0),
+                          /*save_replay_trace=*/(cur_k > 0),
                           d_logits_, nullptr);
+            casd_recording_step_ = false;
 
             int M_v = (int)verify_toks.size();
             q4k::argmax_f32(d_logits_, d_argmax_, M_v, cfg_.vocab_size, compute_stream_);
@@ -1517,20 +1589,35 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             if (!stopped && (int)generated.size() < opts.max_tokens) {
                 if (!emit_tok(bonus_tok)) stopped = true;
             }
-            if (stopped) break;
 
             double td1 = profile_active_ ? now_ms() : 0.0;
             int committed = n_accept + 1;
-            if (committed < M_v) {
-                restore_and_replay_recurrent_states(committed);
-                tok_history_.resize(pos + committed);
+            if (!stopped) {
+                if (committed < M_v) {
+                    restore_and_replay_recurrent_states(committed);
+                    tok_history_.resize(pos + committed);
+                }
+                // Commit ONLY the accepted tokens' target hc_mixed features into DFlash2's KV cache!
+                dflash_->inject(d_dflash_feats_, pos, committed, compute_stream_);
             }
-            // Commit ONLY the accepted tokens' target hc_mixed features into DFlash2's KV cache!
-            dflash_->inject(d_dflash_feats_, pos, committed, compute_stream_);
             if (profile_active_) {
                 CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
                 prof_.dflash_ms += (now_ms() - td1);
             }
+            if (do_casd) {
+                double step_ms = now_ms() - t_step0;
+                int tot_u_ram = 0, tot_u_disk = 0;
+                for (int m = 0; m < M_v; ++m) {
+                    tot_u_ram  += casd_marg_ram_[m];
+                    tot_u_disk += casd_marg_disk_[m];
+                    casd_.record_token_experts(verify_toks[m], casd_actual_exps_[m]);
+                }
+                casd_.observe_step(cur_k, n_accept, draft_confs,
+                                   casd_raw_ram_, casd_marg_ram_,
+                                   casd_raw_disk_, casd_marg_disk_,
+                                   step_ms, tot_u_ram, tot_u_disk);
+            }
+            if (stopped) break;
 
             pos += committed;
             next_tok = bonus_tok;
@@ -1608,7 +1695,17 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
     }
 
     CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
-    profile_active_ = false;
+    profile_active_      = false;
+    casd_track_routing_  = false;
+    casd_recording_step_ = false;
+    if (do_casd) {
+        auto ct = casd_.telemetry();
+        stats.casd_k0_steps  = ct.n_k0_skips;
+        stats.casd_T0_ms     = ct.T0_ms;
+        stats.casd_c_ram_ms  = ct.c_ram_ms;
+        stats.casd_c_disk_ms = ct.c_disk_ms;
+        stats.casd_gamma     = ct.gamma;
+    }
     stats.decode_ms = now_ms() - t_dec0;
     stats.gen_tokens = (int)generated.size();
     stats.cache_stats = expert_cache_.stats();

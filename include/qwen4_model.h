@@ -4,6 +4,7 @@
 #include "kernels.cuh"
 #include "expert_cache.h"
 #include "dflash2.h"
+#include "casd.h"
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -143,7 +144,8 @@ struct GenerateOptions {
     bool  use_mtp = true;
     int   mtp_draft_k = 2;    // number of draft tokens per step (1..3 for MTP, 1..7 for DFlash2)
     bool  use_dflash = false; // use DFlash2 parallel block-diffusion drafter when loaded
-    float dflash_min_conf = 0.35f; // adaptive MoE cutoff: stop drafting when cum_conf < thresh (0 = always full K)
+    bool  use_casd   = false; // Cache-Aware Speculative Decoding (optimizes E[tok/ms] using live cache residency)
+    float dflash_min_conf = 0.35f; // static cumulative confidence cutoff when use_casd=false (0 = always full K)
     bool  use_engram = true;
     bool  stream_stdout = true;
     bool  profile = false;
@@ -173,6 +175,11 @@ struct GenerateStats {
     int    mtp_steps = 0;
     int    mtp_drafted = 0;
     int    mtp_accepted = 0;
+    int    casd_k0_steps = 0;
+    float  casd_T0_ms = 0.0f;
+    float  casd_c_ram_ms = 0.0f;
+    float  casd_c_disk_ms = 0.0f;
+    float  casd_gamma = 0.0f;
     ExpertCacheStats cache_stats;
     StageProfile profile;
 };
@@ -219,6 +226,7 @@ public:
     ExpertCache& mtp_expert_cache() { return mtp_expert_cache_; }
     bool has_dflash() const { return dflash_ != nullptr; }
     int max_ctx() const { return max_ctx_; }
+    void reset_cache_for_bench();
 
     // Calibrate expert frequencies on built-in English+Code corpus (or load saved profile)
     // and pin top experts permanently into 448 GB/s GDDR6 for 100% All-in-VRAM mode!
@@ -370,6 +378,17 @@ private:
     int          cur_coexec_max_ = 0;
     bool         profile_active_ = false;
     StageProfile prof_;
+
+    // v12: Cache-Aware Speculative Decoding (CASD) controller & per-step routing trace
+    CacheAwareSpecController casd_;
+    bool                     casd_track_routing_  = false;
+    bool                     casd_recording_step_ = false;
+    std::vector<int32_t>     casd_step_tokens_;
+    int                      casd_raw_ram_[MAX_BATCH]  = {};
+    int                      casd_marg_ram_[MAX_BATCH] = {};
+    int                      casd_raw_disk_[MAX_BATCH] = {};
+    int                      casd_marg_disk_[MAX_BATCH]= {};
+    uint8_t                  casd_actual_exps_[MAX_BATCH][CacheAwareSpecController::EXP_PER_TOK] = {};
 
     DeviceTensor upload_tensor(const std::string& name, bool required = true);
     void lookup_token_embeddings(const std::vector<int32_t>& tokens, float* h_dst);

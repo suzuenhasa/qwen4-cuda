@@ -1,6 +1,7 @@
 #include "kernels.cuh"
 #include "cpu_moe_avx2.h"
 #include "ggml_quants.h"
+#include "casd.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -783,6 +784,92 @@ static bool test_v11_iq_multi_and_moe() {
     return all_ok;
 }
 
+static bool test_v12_casd_controller() {
+    bool ok = true;
+
+    // 1. Verify online 3x3 ridge-RLS recovers synthetic hardware latency (T0, c_ram, c_disk) accurately
+    {
+        CacheAwareSpecController ctrl;
+        ctrl.configure(/*hybrid_mode=*/false, /*slot_mb=*/1.02, /*pin_ratio=*/0.1);
+        const double true_T0 = 28.0, true_c_ram = 0.42, true_c_disk = 2.40;
+        std::mt19937 rng(1201);
+        std::uniform_int_distribution<int> ur_dist(40, 260);
+        std::uniform_int_distribution<int> ud_dist(0, 60);
+        int zr[8] = {}, zm[8] = {}, zd[8] = {}, zdm[8] = {};
+        std::vector<float> confs = {0.85f, 0.80f, 0.75f};
+        for (int s = 0; s < 120; ++s) {
+            int ur = ur_dist(rng);
+            int ud = (s % 3 == 0) ? ud_dist(rng) : 0;
+            int k  = 1 + (s % 3);
+            double ms = true_T0 + 1.0 * k + true_c_ram * ur + true_c_disk * ud;
+            zr[0] = ur; zm[0] = ur; zd[0] = ud; zdm[0] = ud;
+            ctrl.observe_step(k, 2, confs, zr, zm, zd, zdm, ms, ur, ud);
+        }
+        auto tel = ctrl.telemetry();
+        bool ok_rls = (std::fabs(tel.T0_ms - true_T0) < 3.0f) &&
+                      (std::fabs(tel.c_ram_ms - true_c_ram) < 0.05f) &&
+                      (std::fabs(tel.c_disk_ms - true_c_disk) < 0.30f);
+        ok &= ok_rls;
+        std::printf("  [v12 CASD 3x3 Ridge-RLS recovery] T0=%.1f(%.1f) c_ram=%.3f(%.3f) c_disk=%.2f(%.2f) -> %s\n",
+                    tel.T0_ms, true_T0, tel.c_ram_ms, true_c_ram, tel.c_disk_ms, true_c_disk,
+                    ok_rls ? "PASS" : "FAIL");
+    }
+
+    // 2. Verify cache-aware horizon discrimination: at IDENTICAL confidence, cached draft tokens
+    //    produce a longer verified horizon than cold/disk draft tokens (including k=0 skip!)
+    {
+        CacheAwareSpecController ctrl;
+        ctrl.configure(/*hybrid_mode=*/false, /*slot_mb=*/1.62, /*pin_ratio=*/0.05);
+        uint8_t hot_exps[CacheAwareSpecController::EXP_PER_TOK];
+        uint8_t cold_exps[CacheAwareSpecController::EXP_PER_TOK];
+        for (int il = 0; il < CacheAwareSpecController::N_LAYERS; ++il) {
+            for (int k = 0; k < CacheAwareSpecController::TOP_K; ++k) {
+                hot_exps[il * 8 + k]  = (uint8_t)k;         // experts 0..7   -> Tier-1 VRAM (tier=0)
+                cold_exps[il * 8 + k] = (uint8_t)(200 + k); // experts 200..207 -> Tier-3 Disk (tier=2)
+            }
+        }
+        ctrl.record_token_experts(100, hot_exps);
+        ctrl.record_token_experts(200, cold_exps);
+        auto tier_fn = [](int /*layer*/, int exp) -> int {
+            if (exp < 64) return 0;   // VRAM hit
+            if (exp < 160) return 1;  // RAM miss
+            return 2;                 // Cold disk miss
+        };
+        // Moderate confidence [0.45, 0.70, 0.70]:
+        //   - For hot cached token 100 (0 misses), verifying drafts is nearly free -> k_hot >= 2
+        //   - For cold disk token 200 (320 disk misses!), verifying even draft 1 destroys tok/ms -> k_cold == 0!
+        std::vector<float> confs = {0.45f, 0.70f, 0.70f};
+        std::vector<int32_t> hot_drafts  = {100, 100, 100};
+        std::vector<int32_t> cold_drafts = {200, 200, 200};
+        int k_hot  = ctrl.select_horizon_with_tiers(100, hot_drafts,  confs, tier_fn);
+        int k_cold = ctrl.select_horizon_with_tiers(100, cold_drafts, confs, tier_fn);
+        bool ok_disc = (k_hot >= 2 && k_cold == 0);
+        ok &= ok_disc;
+        std::printf("  [v12 CASD cache-aware discrimination] k_hot=%d vs k_cold=%d (same conf=0.45) -> %s\n",
+                    k_hot, k_cold, ok_disc ? "PASS" : "FAIL");
+    }
+
+    // 3. Verify online Brier gamma calibration moves up on overconfident drafts and down on underconfident drafts
+    {
+        CacheAwareSpecController c_over, c_under;
+        c_over.configure(false, 1.02, 0.1);
+        c_under.configure(false, 1.02, 0.1);
+        int z[8] = {};
+        std::vector<float> confs = {0.75f, 0.75f};
+        for (int i = 0; i < 60; ++i) {
+            c_over.observe_step(2, 0, confs, z, z, z, z, 50.0, 100, 0);  // always rejected -> gamma increases!
+            c_under.observe_step(2, 2, confs, z, z, z, z, 50.0, 100, 0); // always accepted -> gamma decreases!
+        }
+        float g_over  = c_over.telemetry().gamma;
+        float g_under = c_under.telemetry().gamma;
+        bool ok_gam = (g_over > 1.55f && g_under < 1.25f);
+        ok &= ok_gam;
+        std::printf("  [v12 CASD Brier gamma adaptation] g_over=%.2f (>1.55) g_under=%.2f (<1.25) -> %s\n",
+                    g_over, g_under, ok_gam ? "PASS" : "FAIL");
+    }
+    return ok;
+}
+
 int main() {
     std::printf("=== qwen4-cuda Kernel Mathematical Verification Suite ===\n");
     bool all_ok = true;
@@ -813,6 +900,7 @@ int main() {
     all_ok &= test_v9_deterministic_moe_down();
     all_ok &= test_v95_multi_avx2_unpack_once();
     all_ok &= test_v11_iq_multi_and_moe();
+    all_ok &= test_v12_casd_controller();
 
     std::printf("=== RESULT: %s ===\n", all_ok ? "ALL TESTS PASSED!" : "FAILURE DETECTED!");
     return all_ok ? 0 : 1;

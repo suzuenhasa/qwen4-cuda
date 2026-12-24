@@ -59,8 +59,28 @@ public:
     const ExpertCacheStats& stats() const { return stats_; }
 
     int gpu_slots() const { return n_gpu_slots_; }
+    int pin_slots() const { return n_pin_slots_; }
     int ram_slots() const { return n_ram_slots_; }
+    int n_layers()  const { return n_layers_; }
+    int n_experts() const { return n_experts_; }
     size_t slot_bytes() const { return slot_bytes_; }
+
+    // O(1) live tier residency queries (used by Cache-Aware Speculative Decoding)
+    bool is_in_vram(int layer, int exp) const {
+        int key = layer * n_experts_ + exp;
+        return key >= 0 && key < (int)gpu_slot_of_.size() && gpu_slot_of_[key] >= 0;
+    }
+    bool is_in_ram_or_pin(int layer, int exp) const {
+        int key = layer * n_experts_ + exp;
+        if (key < 0) return false;
+        if (n_pin_slots_ > 0 && key < (int)pin_slot_of_.size() && pin_slot_of_[key] >= 0) return true;
+        if (n_ram_slots_ > 0 && key < (int)ram_slot_of_.size() && ram_slot_of_[key] >= 0) return true;
+        return false;
+    }
+
+    // Clear Tier-1 GPU VRAM cache & LFU counters while preserving Tier-1.5/Tier-2 host RAM pools
+    // (enables strictly controlled, identical-starting-state benchmark comparisons across policies).
+    void reset_vram_cache();
 
     // Pre-warm Tier 1 GPU slots with an even round-robin across layers (or specific hot list)
     // Optional: call after init so first token doesn't start completely cold.

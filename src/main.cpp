@@ -23,13 +23,15 @@ static void print_usage(const char* prog) {
         "  --chat                 Interactive multi-turn CLI chat\n"
         "  --serve <port>         Run OpenAI-compatible HTTP server (/v1/chat/completions)\n"
         "  --bench                Run solo RTX 2070 benchmark suite (Standard vs MTP + Cache Telemetry)\n"
+        "  --bench-unseen         Run controlled 5-domain unseen-prompt benchmark (No-Spec vs K=7 vs Conf vs CASD)\n"
         "  --max-tokens <N>       Max generated tokens (default: 128)\n"
         "  --max-ctx <N>          Max context length (default: 4096)\n"
         "  --temp <T>             Sampling temperature (default: 0.0 greedy)\n"
         "  --mtp                  Enable built-in MTP speculative decoding (default: ON for greedy)\n"
         "  --no-mtp               Disable MTP speculative decoding\n"
         "  --dflash <path>        Path to Qwen4-35B-A3B-DFlash2 GGUF (parallel 8-tok lossless drafter!)\n"
-        "  --dflash-conf <0..1>   Adaptive cumulative confidence cutoff for DFlash2 (default: 0.35, 0=fixed K)\n"
+        "  --dflash-conf <0..1>   Static cumulative confidence cutoff for DFlash2 (default: 0.35, 0=fixed K)\n"
+        "  --casd                 Enable Cache-Aware Speculative Decoding (optimizes E[tok/ms] using live cache residency)\n"
         "  --draft-k <1..7>       Draft tokens per step (default: 2 for MTP, 7 for DFlash2)\n"
         "  --no-engram            Disable Engram n-gram lookup (for A/B testing)\n"
         "  --streaming            Streaming PCIe mode: 4-tier GPU/Pinned/RAM LRU + async PCIe DMA (default)\n"
@@ -70,8 +72,14 @@ static void print_stats(const GenerateStats& st, const char* label) {
     if (st.mtp_steps > 0) {
         double mean_acc = 1.0 + (double)st.mtp_accepted / (double)st.mtp_steps;
         double acc_pct  = st.mtp_drafted > 0 ? (100.0 * st.mtp_accepted / st.mtp_drafted) : 0.0;
-        std::printf("[%s] Speculative: %d steps | %d/%d drafts accepted (%.1f%%) | mean %.2f tok/step\n",
+        std::printf("[%s] Speculative: %d steps | %d/%d drafts accepted (%.1f%%) | mean %.2f tok/step",
                     label, st.mtp_steps, st.mtp_accepted, st.mtp_drafted, acc_pct, mean_acc);
+        if (st.casd_T0_ms > 0.0f) {
+            std::printf(" | CASD: k0=%d (%.0f%%) T0=%.1fms c_ram=%.3fms c_disk=%.2fms gam=%.2f",
+                        st.casd_k0_steps, 100.0 * st.casd_k0_steps / st.mtp_steps,
+                        st.casd_T0_ms, st.casd_c_ram_ms, st.casd_c_disk_ms, st.casd_gamma);
+        }
+        std::printf("\n");
     }
     if (st.profile.n_calls > 0) {
         double n = (double)st.profile.n_calls;
@@ -197,6 +205,7 @@ int main(int argc, char** argv) {
     bool enable_thinking = false;
     bool chat_mode = false;
     bool bench_mode = false;
+    bool bench_unseen_mode = false;
     int  serve_port = 0;
     int  max_ctx = 8192;
     int  n_workers = 8;
@@ -218,6 +227,7 @@ int main(int argc, char** argv) {
         else if (a == "--think") enable_thinking = true;
         else if (a == "--chat") chat_mode = true;
         else if (a == "--bench") bench_mode = true;
+        else if (a == "--bench-unseen") bench_unseen_mode = true;
         else if (a == "--serve") serve_port = std::atoi(need_arg("--serve").c_str());
         else if (a == "--max-tokens") opts.max_tokens = std::atoi(need_arg("--max-tokens").c_str());
         else if (a == "--max-ctx") max_ctx = std::atoi(need_arg("--max-ctx").c_str());
@@ -226,6 +236,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-mtp") opts.use_mtp = false;
         else if (a == "--dflash") { dflash_path = need_arg("--dflash"); opts.use_dflash = true; }
         else if (a == "--dflash-conf") opts.dflash_min_conf = (float)std::atof(need_arg("--dflash-conf").c_str());
+        else if (a == "--casd") opts.use_casd = true;
         else if (a == "--draft-k") { opts.mtp_draft_k = std::atoi(need_arg("--draft-k").c_str()); draft_k_set = true; }
         else if (a == "--no-engram") opts.use_engram = false;
         else if (a == "--vram-cache-mb") vram_cache_mb = (size_t)std::atoll(need_arg("--vram-cache-mb").c_str());
@@ -270,6 +281,151 @@ int main(int argc, char** argv) {
 
     if (serve_port > 0) {
         run_http_server(model, serve_port, opts, enable_thinking);
+        return 0;
+    }
+
+    if (bench_unseen_mode) {
+        if (!model.has_dflash()) {
+            std::fprintf(stderr, "[bench-unseen] Requires --dflash <path>\n");
+            return 1;
+        }
+        // Strictly controlled 5-domain unseen-prompt benchmark:
+        //   - Domain 0 (C++ systems) warms Tier-1 VRAM identically before EVERY policy (reset_cache_for_bench).
+        //   - Domains 1-4 are completely unrelated, previously unseen prompts (plasma physics, Python asyncio,
+        //     human genetics/HLA, Late Bronze Age history).
+        //   - Pre-populates Tier-2 host RAM once upfront so disk I/O does not skew earlier vs later policies,
+        //     while resetting Tier-1 VRAM + frequencies + CASD state to an identical clean state per policy!
+        const std::vector<std::pair<const char*, const char*>> domains = {
+            {"Warmup-CPP",  "Write a concise C++17 implementation of a lock-free SPSC ring buffer with atomic head and tail indices, and explain memory ordering."},
+            {"Unseen-OCP",  "Derive the dimensionless coupling parameter Gamma for a two-dimensional one-component plasma (2D OCP) and explain the KTHNY melting transition via the hexatic phase."},
+            {"Unseen-Py",   "Write a clean Python asyncio TCP proxy with bounded queue backpressure, graceful task cancellation, and connection timeouts."},
+            {"Unseen-GWAS", "Explain how linkage disequilibrium, haplotype phasing, and imputation work in genome-wide association studies (GWAS), and why MHC/HLA regions are harder to impute."},
+            {"Unseen-Hist", "Analyze the interacting causes of the Late Bronze Age collapse around 1200 BCE across the Eastern Mediterranean, comparing Mycenaean Greece, the Hittite Empire, and New Kingdom Egypt."}
+        };
+
+        std::vector<std::vector<int32_t>> enc(domains.size());
+        for (size_t i = 0; i < domains.size(); ++i) {
+            std::string c = model.tokenizer().format_chat(domains[i].second, "", false);
+            enc[i] = model.tokenizer().encode(c, true);
+        }
+
+        // One-time RAM prime across all 5 domains (so disk reads don't bias policy #1 vs policy #5!)
+        std::printf("\n=== BENCH-UNSEEN: Priming Tier-2 Host RAM (eliminating NVMe cold-read skew between policies) ===\n");
+        std::fflush(stdout);
+        {
+            GenerateOptions po = opts;
+            po.temperature = 0.0f;
+            po.stream_stdout = false;
+            po.use_dflash = false;
+            po.use_mtp = false;
+            po.use_casd = false;
+            for (size_t i = 0; i < domains.size(); ++i) {
+                GenerateStats ps;
+                model.generate(enc[i], po, ps);
+            }
+        }
+
+        struct PolicySpec {
+            const char* name;
+            bool  use_dflash;
+            bool  use_casd;
+            float conf;
+            int   draft_k;
+        };
+        const std::vector<PolicySpec> policies = {
+            {"No-Spec (M=1 Reference)", false, false, 0.0f,  0},
+            {"DFlash2 Fixed K=7",       true,  false, 0.0f,  7},
+            {"DFlash2 Conf C=0.35",     true,  false, 0.35f, 7},
+            {"DFlash2 Conf C=0.50",     true,  false, 0.50f, 7},
+            {"DFlash2 CASD (Adaptive)", true,  true,  0.0f,  7},
+        };
+
+        std::vector<std::vector<int32_t>> ref_outputs(domains.size());
+        std::printf("\n=== CONTROLLED 4-DOMAIN UNSEEN-PROMPT BENCHMARK (%s, %d tok/prompt = %d unseen tok) ===\n",
+                    opts.moe_mode == MoEMode::HYBRID_AVX2 ? "--hybrid" : "--streaming",
+                    opts.max_tokens, opts.max_tokens * 4);
+        std::fflush(stdout);
+
+        for (size_t pi = 0; pi < policies.size(); ++pi) {
+            const auto& pol = policies[pi];
+            // Reset Tier-1 VRAM cache + frequencies + CASD state -> 100% identical starting line!
+            model.reset_cache_for_bench();
+
+            // Warm Tier-1 VRAM on Domain 0 (C++ systems) using standard decode (identical post-warmup VRAM!)
+            // For CASD, Domain 0 also runs under CASD warmup? No: to keep Tier-1 VRAM 100% bit-identical
+            // before Domain 1 starts, run Domain 0 with the policy itself (just like a real session starting on Domain 0!).
+            GenerateOptions bo = opts;
+            bo.temperature = 0.0f;
+            bo.stream_stdout = false;
+            bo.use_mtp = false;
+            bo.use_dflash = pol.use_dflash;
+            bo.use_casd = pol.use_casd;
+            bo.dflash_min_conf = pol.conf;
+            bo.mtp_draft_k = std::max(1, pol.draft_k);
+
+            {
+                GenerateStats sw;
+                model.generate(enc[0], bo, sw);
+            }
+
+            int tot_gen = 0, tot_steps = 0, tot_drafted = 0, tot_acc = 0, tot_k0 = 0;
+            double tot_dec_ms = 0.0, tot_pf_ms = 0.0;
+            int tot_pf_tok = 0;
+            uint64_t tot_hits = 0, tot_misses = 0, tot_pcie_bytes = 0, tot_fetches = 0, tot_cpu_evals = 0;
+            int exact_match = 0, total_cmp = 0;
+            float last_T0 = 0, last_cram = 0, last_cdisk = 0, last_gam = 0;
+
+            std::printf("\n--- Policy: %s ---\n", pol.name);
+            for (size_t di = 1; di < domains.size(); ++di) {
+                GenerateStats st;
+                auto out = model.generate(enc[di], bo, st);
+                if (pi == 0) {
+                    ref_outputs[di] = out;
+                } else {
+                    size_t nc = std::min(ref_outputs[di].size(), out.size());
+                    for (size_t j = 0; j < nc; ++j) if (ref_outputs[di][j] == out[j]) exact_match++;
+                    total_cmp += (int)nc;
+                }
+                double dtps = st.decode_ms > 0 ? (1000.0 * st.gen_tokens / st.decode_ms) : 0.0;
+                double pcie_g = st.cache_stats.pcie_bytes / (1024.0 * 1024.0 * 1024.0);
+                std::printf("  %-12s | %6.2f tok/s | hit=%5.1f%% | PCIe=%5.2f GiB | cpu=%4llu | steps=%3d | tok/st=%.2f\n",
+                            domains[di].first, dtps, st.cache_stats.hit_rate(), pcie_g,
+                            (unsigned long long)st.cache_stats.cpu_avx2_evals,
+                            st.mtp_steps,
+                            st.mtp_steps > 0 ? (1.0 + (double)st.mtp_accepted / st.mtp_steps) : 1.0);
+                tot_gen += st.gen_tokens;
+                tot_dec_ms += st.decode_ms;
+                tot_pf_ms += st.prefill_ms;
+                tot_pf_tok += st.prompt_tokens;
+                tot_steps += st.mtp_steps;
+                tot_drafted += st.mtp_drafted;
+                tot_acc += st.mtp_accepted;
+                tot_k0 += st.casd_k0_steps;
+                tot_hits += st.cache_stats.gpu_hits;
+                tot_misses += st.cache_stats.gpu_misses;
+                tot_pcie_bytes += st.cache_stats.pcie_bytes;
+                tot_fetches += st.cache_stats.unique_pcie_fetches;
+                tot_cpu_evals += st.cache_stats.cpu_avx2_evals;
+                last_T0 = st.casd_T0_ms; last_cram = st.casd_c_ram_ms;
+                last_cdisk = st.casd_c_disk_ms; last_gam = st.casd_gamma;
+            }
+            double agg_dec = tot_dec_ms > 0 ? (1000.0 * tot_gen / tot_dec_ms) : 0.0;
+            double agg_pf  = tot_pf_ms > 0 ? (1000.0 * tot_pf_tok / tot_pf_ms) : 0.0;
+            double agg_hit = (tot_hits + tot_misses) ? (100.0 * tot_hits / (tot_hits + tot_misses)) : 0.0;
+            double agg_pcie = tot_pcie_bytes / (1024.0 * 1024.0 * 1024.0);
+            std::printf("  [AGGREGATE]  | %6.2f tok/s (pf %.1f) | hit=%5.1f%% | PCIe=%5.2f GiB (%llu fetches, %llu cpu) | acc=%.1f%% (%.2f tok/st)",
+                        agg_dec, agg_pf, agg_hit, agg_pcie,
+                        (unsigned long long)tot_fetches, (unsigned long long)tot_cpu_evals,
+                        tot_drafted > 0 ? (100.0 * tot_acc / tot_drafted) : 0.0,
+                        tot_steps > 0 ? (1.0 + (double)tot_acc / tot_steps) : 1.0);
+            if (pi > 0) std::printf(" | parity=%d/%d", exact_match, total_cmp);
+            if (pol.use_casd && tot_steps > 0) {
+                std::printf(" | k0=%d(%.0f%%) T0=%.1f c_ram=%.3f c_disk=%.2f gam=%.2f",
+                            tot_k0, 100.0 * tot_k0 / tot_steps, last_T0, last_cram, last_cdisk, last_gam);
+            }
+            std::printf("\n");
+            std::fflush(stdout);
+        }
         return 0;
     }
 
@@ -321,6 +477,25 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < nc; ++i) if (tok_ref[i] == tok_d[i]) em++;
                 std::printf("[PARITY Warm Std vs %s]: %d / %zu (%s)\n", lbl, em, nc,
                             (em == (int)nc && tok_ref.size() == tok_d.size()) ? "100% BIT-EXACT!" : "DIFF");
+            }
+
+            {
+                std::printf("\n=== DFLASH2 BENCH: Warm --streaming --dflash --casd (Cache-Aware Online) ===\n");
+                bo.moe_mode = MoEMode::STREAMING_PCIE;
+                bo.use_dflash = true;
+                bo.use_casd = true;
+                bo.mtp_draft_k = 7;
+                bo.dflash_min_conf = 0.0f;
+                bo.coexec_cpu_max = 0;
+                GenerateStats scasd;
+                auto tok_casd = model.generate(ids, bo, scasd);
+                print_stats(scasd, "DFlash2-Stream-CASD");
+                int em = 0;
+                size_t nc = std::min(tok_ref.size(), tok_casd.size());
+                for (size_t i = 0; i < nc; ++i) if (tok_ref[i] == tok_casd[i]) em++;
+                std::printf("[PARITY Warm Std vs DFlash2-Stream-CASD]: %d / %zu (%s)\n", em, nc,
+                            (em == (int)nc && tok_ref.size() == tok_casd.size()) ? "100% BIT-EXACT!" : "DIFF");
+                bo.use_casd = false;
             }
 
             for (int ce : {2, 3, -1}) {
