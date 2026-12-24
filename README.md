@@ -12,9 +12,24 @@
 
 ---
 
-## Verified Solo RTX 2070 (8 GB, `sm_75`, PCIe 3.0 ×16 + Ryzen 7 2700X) Benchmarks
+## Verified Solo RTX 2070 (8 GB, `sm_75`, PCIe 3.0 ×16) Benchmarks
 
-Model: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`: `20.52 GB` trunk+MTP + `11.52 GB` Engram table = `32.04 GB`) + `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (`161.9 MiB` VRAM), 8K context `--max-ctx 8192`, cold load `~7.7 s` on native ext4 (WSL2 Linux).
+Model: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`: `20.52 GB` trunk+MTP + `11.52 GB` Engram table = `32.04 GB`) + `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (`161.9 MiB` VRAM), 8K context `--max-ctx 8192`.
+
+### Native Bare-Metal Linux (`RTX 2070` 8 GB + Xeon E5-1680 v3 8C, `100%` Pinned Tier-1.5, Cold Load `6.56 s`)
+
+Zero WSL2/WDDM overhead frees `~1.0 GiB` extra GDDR6 (**`2,775 / 10,240` = `4.40 GiB` Tier-1 VRAM**) and unlocks **`10,240 / 10,240` (`16.25 GiB`) 100% zero-copy `12 GB/s` pinned DMA**:
+
+| Mode (96 tok, warm, un-profiled) | Quality | Prefill (tok/s) | Decode (tok/s) | GPU Cache Hit | PCIe / 96 tok | Speculative Accept |
+|---|---|---:|---:|---:|---:|---:|
+| **v10 `--streaming --dflash` (Cold #1, `6,185` disk!)** | **Lossless 256-exp** | **40.8** | **32.24** | **67.4%** | **21.02 GiB** | **3.06 tok/step (57.9%)** |
+| **v10 `--streaming` (no drafter, 100% GPU)** | **Lossless 256-exp** | **67.4** | **31.75** | **79.3%** | **13.30 GiB** | — |
+| **v10 `--streaming --dflash` (`C=0.35`, 100% GPU)** | **Lossless (`96/96` bit-exact!)** | **71.8** | **38.51** | **82.4%** | **13.65 GiB** | **3.06 tok/step (57.9%)** |
+| **v10 `--streaming --dflash` (`C=0.50`, 100% GPU)** | **Lossless (`96/96` bit-exact!)** | **72.9** | **41.64** | **83.1%** | **12.00 GiB** | **2.80 tok/step (70.8%)** |
+| **v10 `--hybrid --dflash` (`C=0.50`, `K=5`)** | **Lossless 256-exp** | **73.6** | **47.16** | **83.7%** | **`0.00 GiB`!** | **2.64 tok/step (70.2%)** |
+| **v10 `--streaming --dflash --coexec auto` (`K=5`)** | **Lossless 256-exp** | **`97.1`** | **`50.31`** | **81.7%** | **6.16 GiB** | **3.33 tok/step (68.6%)** |
+
+### WSL2 Linux Desktop (`RTX 2070` 8 GB + Ryzen 7 2700X, `832 MiB` WSL2 Pinned Cap, Cold Load `~7.7 s`)
 
 | Mode (96 tok, warm, un-profiled) | Quality | Prefill (tok/s) | Decode (tok/s) | GPU Expert Cache Hit | PCIe / 96 tok | Speculative Accept |
 |---|---|---:|---:|---:|---:|---:|
@@ -29,7 +44,7 @@ Model: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`: `20.52 GB` trunk+MTP + `11.52 
 | **v10 `--hybrid --dflash` (`C=0.50`, `K=5/7`)** | **Lossless 256-exp** | **67.1–68.5** | **32.98–41.67** | **77.7–80.5%** | **0.05–0.08 GiB (-99.5%!)** | **3.50–3.80 tok/step (74–78%)** |
 | `--vram-only --mtp --draft-k 3` *(57/256 pruned)* | Degraded* | 84.0 | 36.13 | 100% (GPU-only) | 0.00 GiB | 3.00 tok/step |
 
-> *\*Honest experimental finding:* In v10, **100% lossless all-256-expert `--hybrid --dflash --dflash-conf 0.50` (`32.98–41.67 tok/s`) now outperforms our older lossy pruned `--vram-only` mode (`36.13 tok/s`)** while preserving full Qwen 4 quality and using only `0.05–0.08 GiB` of PCIe bandwidth! For **100% bit-exact (`96/96`) GPU-only greedy parity** against non-speculative standard decode, use `--streaming --dflash --dflash-conf 0.50` (`21.65 tok/s`).
+> *\*Honest experimental finding:* In v10, **100% lossless all-256-expert execution (`41.67 tok/s` WSL2 Hybrid / `50.31 tok/s` bare-metal Linux Dual-Pipe CoExec, `47.16 tok/s` bare-metal Hybrid with `0.00 GiB` PCIe!) decisively beats our older lossy pruned `--vram-only` mode (`36.13 tok/s`)** while preserving full Qwen 4 quality! For **100% bit-exact (`96/96`) GPU-only greedy parity** against non-speculative standard decode, use `--streaming --dflash --dflash-conf 0.50` (`41.64 tok/s` native Linux / `21.65 tok/s` WSL2).
 
 ### Kernel Verification (`make test` — 45 / 45 PASSED)
 * **All 5 Turing `__dp4a` 32-Lane Cooperative Superblock + 4-Superblock Bank-Conflict-Free `SmemBCF` / `SmemBCF_Q8` GPU Kernels** (`Q8_0`, `IQ4_XS` inline PTX `prmt.b32`, `Q4_K`, `Q5_K`, `Q6_K`) at `K=512` & `K=2048` (`M=1, 3, 4`): `0.21%–0.48%` relative L2 vs exact FP32 reference (`0 / 800,000` bit-exact `IQ4_NL` PTX decode, `6.86×` faster than divergent constant-cache LUT!).
